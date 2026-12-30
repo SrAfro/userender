@@ -1,4 +1,4 @@
-/* Escalas de Plantão — app (Supabase) */
+/* Rendê · Escalas de plantão — app (Supabase) */
 {
 const CFG = window.APP_CONFIG || {};
 const DAY = 864e5, H = 36e5;
@@ -89,6 +89,7 @@ function msgErro(x) {
   if (/Invalid login credentials/i.test(m)) return 'E-mail ou senha incorretos';
   if (/Email not confirmed/i.test(m)) return 'Confirme seu e-mail antes de entrar (veja a caixa de entrada e o spam)';
   if (/User already registered/i.test(m)) return 'Este e-mail já tem conta. Use "Entrar" ou "Esqueci minha senha".';
+  if (/AUTOAVALIACAO/.test(m)) return 'Ninguém pode avaliar a si mesmo';
   if (/EMAIL_NAO_CONVIDADO|Database error saving new user/i.test(m)) return 'Este e-mail não foi convidado. Peça ao gestor para incluí-lo no grupo da escala.';
   if (/Password should be at least/i.test(m)) return 'A senha precisa ter pelo menos 6 caracteres';
   if (/rate limit|too many/i.test(m)) return 'Muitas tentativas. Aguarde alguns minutos e tente de novo.';
@@ -153,6 +154,11 @@ async function recarregar() {
 }
 
 /* ---------- convites por e-mail / WhatsApp ---------- */
+function zapOfertasTxt(esc, mes) {
+  const os = S.ofertas.filter(o => o.escalaId === esc.id && mesDe(o.data) === mes && o.status === 'aberta');
+  const vagas = os.reduce((a, o) => a + o.vagas, 0), prazo = os.length ? Math.min(...os.map(o => o.fechaEm)) : null;
+  return `*${esc.nome}*: plantões de ${mesTxt(mes)} abertos para candidatura.\n${vagas} vaga(s) em ${os.length} turno(s).\n${prazo ? `Prazo para se candidatar: até ${fdt(prazo)}.\n` : ''}Candidate-se pelo app: ${location.origin + location.pathname}#ofertas`
+}
 const linkConvite = em => location.origin + location.pathname + '#convite=' + encodeURIComponent(em);
 const envioDe = em => (S.envios || []).find(x => x.email === em);
 function conviteStatus(em) { const v = envioDe(em); return v?.enviado_em ? `Convite enviado em ${fdt(ms(v.enviado_em))}` : v?.erro ? `Último envio falhou: ${e(v.erro)}` : 'E-mail de convite ainda não enviado' }
@@ -182,6 +188,8 @@ let appVazio = false;
 function telaLogin() {
   const wk = ['D', 'N', 'P', 'D', '', 'N', 'D'];
   return `<div class="login"><div>
+    <img class="logo-entrada" src="assets/logo-fundo-escuro.png" alt="Rendê" width="166" height="220">
+    <p class="sub">Escalas de plantão</p>
     <h1>Escalas de plantão,<br><em>sem planilha</em><br>e sem grupo de WhatsApp.</h1>
     <p>Ofertas com contagem regressiva, disputa por sorteio quando há mais candidatos que vagas, trocas com aceite dos dois lados e registro de tudo para o gestor.</p>
     <div class="week">${DOW.map((d, i) => `<div>${d}<i class="${wk[i] === 'N' ? 'n' : wk[i] === 'P' ? 'p' : ''}" ${wk[i] ? '' : 'style="opacity:.15"'}></i><i class="n" style="opacity:${i % 2 ? 1 : .3}"></i></div>`).join('')}</div>
@@ -199,26 +207,53 @@ function telaLogin() {
 }
 
 /* ---------- navegação ---------- */
-function navItens() {
-  const p = [['painel', 'Painel'], ['ofertas', 'Ofertas'], ['meus', 'Meus plantões'], ['trocas', 'Trocas'], ['calc', 'Calculadora'], ['perfil', 'Meu perfil'], ['notifs', 'Avisos']];
-  const g = [['painel', 'Painel'], ['mapa', 'Mapa da escala'], ['gofertas', 'Ofertar plantões'], ['fixas', 'Escalas fixas'], ['solic', 'Solicitações'], ['aval', 'Avaliações'], ['escalas', 'Escalas e grupos']];
-  const meusPl = escDoUser(me).length ? [['meus', 'Meus plantões'], ['ofertas', 'Ofertas']] : [];
-  if (me.papel === 'plantonista') return p;
-  if (me.papel === 'gestor') return [...g, ...meusPl, ['perfil', 'Meu perfil'], ['notifs', 'Avisos']];
-  return [...g, ['usuarios', 'Usuários'], ['config', 'Configurações'], ['audit', 'Auditoria'], ...meusPl, ['perfil', 'Meu perfil'], ['notifs', 'Avisos']];
+// Menu: gestor/admin que também está em algum grupo tem dois modos, "Gestão" e "Meus plantões"
+const NAV_P = [['painel', 'Painel'], ['ofertas', 'Ofertas'], ['meus', 'Meus plantões'], ['trocas', 'Trocas'], ['calc', 'Calculadora'], ['perfil', 'Meu perfil'], ['notifs', 'Avisos']];
+const NAV_G = [['painel', 'Painel'], ['mapa', 'Mapa da escala'], ['gofertas', 'Ofertar plantões'], ['fixas', 'Escalas fixas'], ['solic', 'Solicitações'], ['aval', 'Avaliações'], ['escalas', 'Escalas e grupos']];
+const SO_P = ['ofertas', 'meus', 'trocas', 'calc'];
+const temModoPlantao = () => isGest() && escDoUser(me).length > 0;
+function modoAtual() { if (!isGest()) return 'plantao'; if (!temModoPlantao()) return 'gestao'; return ui.modo === 'plantao' ? 'plantao' : 'gestao' }
+function navPrincipal(m) { if (m === 'plantao') return NAV_P; return me.papel === 'admin' ? [...NAV_G, ['usuarios', 'Usuários']] : NAV_G }
+function navMais(m) { if (m === 'plantao') return []; return [...(me.papel === 'admin' ? [['config', 'Configurações'], ['audit', 'Auditoria']] : []), ['perfil', 'Meu perfil'], ['notifs', 'Avisos']] }
+function navItens(m = modoAtual()) { return [...navPrincipal(m), ...navMais(m)] }
+function setModo(m) { ui.modo = m; try { localStorage.setItem('modo', m) } catch (x) { } }
+// escolhe o modo certo para uma aba (ex.: link do e-mail para "Meus plantões")
+function irPara(r, m) {
+  if (isGest()) {
+    if (m && (m === 'gestao' || temModoPlantao())) setModo(m);
+    else if (SO_P.includes(r) && temModoPlantao()) setModo('plantao');
+    else if (!navItens().some(x => x[0] === r) && navItens('gestao').some(x => x[0] === r)) setModo('gestao');
+  }
+  route = navItens().some(x => x[0] === r) ? r : 'painel';
+}
+function menuCelular() {
+  const bloco = (titulo, m, itens) => `<div class="menu-lista">${titulo ? `<h4>${titulo}</h4>` : ''}${itens.map(([r, t]) => `<button data-a="go" data-r="${r}" data-m="${m}" class="${modoAtual() === m && route === r ? 'on' : ''}">${t}</button>`).join('')}</div>`;
+  const conta = [['perfil', 'Meu perfil'], ['notifs', 'Avisos']];
+  let h = '';
+  if (!isGest()) h = bloco('', 'plantao', NAV_P);
+  else {
+    h = bloco(temModoPlantao() ? 'Gestão' : '', 'gestao', [...navPrincipal('gestao'), ...navMais('gestao').filter(x => !conta.some(c => c[0] === x[0]))]);
+    if (temModoPlantao()) h += bloco('Meus plantões', 'plantao', NAV_P.filter(x => !conta.some(c => c[0] === x[0])));
+    h += bloco('Conta', modoAtual(), conta);
+  }
+  modal(`<div class="row" style="justify-content:space-between;align-items:center"><h3>Menu</h3><button class="btn s" data-a="fechar">Fechar</button></div>${h}<div class="menu-lista"><button data-a="sair">Sair</button></div>`);
 }
 const PAP = { admin: 'Administrador master', gestor: 'Gestor de escala', plantonista: 'Plantonista' };
 function render() {
   if (!sb) { $('#root').innerHTML = telaSetup(); return }
   if (!me || !S) { $('#root').innerHTML = telaLogin(); return }
-  const nv = navItens(); if (!nv.some(x => x[0] === route)) route = 'painel';
+  const m = modoAtual(); if (!navItens(m).some(x => x[0] === route)) route = 'painel';
   if (me.papel === 'plantonista' && !me.registro) route = 'perfil';
   const nl = S.notifs.filter(n => !n.lida).length;
-  $('#root').innerHTML = `<header><div class="bar"><h1>${e(S.config.appNome)}</h1>
-    <div class="who">${e(me.nome || me.email)}<small>${PAP[me.papel]}</small></div>
+  const prin = navPrincipal(m), mais = navMais(m), maisOn = mais.some(x => x[0] === route);
+  const modos = temModoPlantao() ? `<div class="modos" role="group" aria-label="Modo">${[['gestao', 'Gestão'], ['plantao', 'Meus plantões']].map(([k, t]) => `<button data-a="modo" data-m="${k}" class="${m === k ? 'on' : ''}" aria-pressed="${m === k}">${t}</button>`).join('')}</div>` : '';
+  $('#root').innerHTML = `<header><div class="bar"><h1><img src="assets/horizontal-fundo-escuro.png" alt="Rendê" width="98" height="32"><span>Escalas de plantão</span></h1>${modos}
+    <div class="who">${e(me.nome || me.email)}<small>${PAP[me.papel]}${temModoPlantao() ? ` · ${m === 'gestao' ? 'Gestão' : 'Meus plantões'}` : ''}</small></div>
     <button class="ib" data-a="go" data-r="notifs" aria-label="Avisos">Avisos${nl ? `<b>${nl}</b>` : ''}</button>
-    <button class="ib" data-a="sair">Sair</button></div>
-    <nav>${nv.map(([r, t]) => `<button data-a="go" data-r="${r}" class="${r === route ? 'on' : ''}">${t}</button>`).join('')}</nav></header>
+    <button class="ib sair" data-a="sair">Sair</button>
+    <button class="ib menu-btn" data-a="menu" aria-label="Abrir menu">☰ Menu</button></div>
+    <nav aria-label="Abas">${prin.map(([r, t]) => `<button data-a="go" data-r="${r}" class="${r === route ? 'on' : ''}">${t}</button>`).join('')}
+    ${mais.length ? `<div class="mais"><button data-a="mais" class="${maisOn ? 'on' : ''}" aria-expanded="false" aria-haspopup="true">${maisOn ? e(mais.find(x => x[0] === route)[1]) : 'Mais'} ▾</button><div class="mais-menu" hidden>${mais.map(([r, t]) => `<button data-a="go" data-r="${r}" class="${r === route ? 'on' : ''}">${t}</button>`).join('')}</div></div>` : ''}</nav></header>
     <main>${(V[route] || V.painel)()}</main>`;
 }
 function telaSetup() { return `<main><div class="card"><h3>Configuração pendente</h3><p>Preencha <code>config.js</code> com o endereço e a chave pública do Supabase (veja o README).</p></div></main>` }
@@ -239,7 +274,7 @@ function trocaRow(t, acts = '') { const st = TRS[t.status]; return `<div class="
 
 /* ---- plantonista ---- */
 V.painel = function () {
-  if (isGest()) return painelGestor();
+  if (isGest() && modoAtual() === 'gestao') return painelGestor();
   const pend = S.plantoes.filter(p => p.userId === me.id && p.status === 'a_confirmar');
   const fx = S.fixas.filter(f => f.userId === me.id && f.status === 'pendente');
   const tr = S.trocas.filter(t => t.para === me.id && t.status === 'pendente');
@@ -291,7 +326,9 @@ V.meus = function () {
   const ps = S.plantoes.filter(p => p.userId === me.id && mesDe(p.data) === ui.mes && ativos.includes(p.status)).sort((a, b) => ini(a) - ini(b));
   const fx = S.fixas.filter(f => f.userId === me.id && f.status === 'pendente');
   const ant = S.plantoes.filter(p => p.userId === me.id && mesDe(p.data) === ui.mes && !ativos.includes(p.status));
+  const falta = S.plantoes.filter(p => p.userId === me.id && p.status === 'a_confirmar').sort((a, b) => (a.prazo || ini(a)) - (b.prazo || ini(b)));
   return `<div class="title"><h2>Meus plantões</h2>${mesNav()}</div>
+  ${falta.length ? `<div class="card" style="border-color:var(--pink)"><h3>Falta confirmar (${falta.length})</h3><p class="mut">Todos os plantões aguardando sua confirmação, de qualquer mês.</p>${falta.map(p => pRow(p, `<button class="btn s p" data-a="confirmar" data-id="${p.id}">Confirmar</button>`)).join('')}</div>` : ''}
   ${fx.map(f => `<div class="card"><h3>Escala fixa aguardando seu aceite</h3><p class="mut">${e(ES(f.escalaId)?.nome)} · ${fixaTxt(f)} · <b>${vigTxt(f)}</b></p><p class="mut">${mesTxt(f.mes)}: ${datasFixa(f).map(fdata).join(', ')}</p>${f.continua ? '<div class="note">Ao aceitar, os próximos meses são reservados automaticamente para você, já confirmados. O gestor pode cancelar a qualquer momento.</div>' : ''}<div class="row"><button class="btn p" data-a="fixaAceitar" data-id="${f.id}">Aceitar escala fixa</button><button class="btn d" data-a="fixaRecusar" data-id="${f.id}">Recusar</button></div></div>`).join('')}
   <div class="card">${ps.map(p => {
     const fut = ini(p) > Date.now(); let a = '';
@@ -366,7 +403,7 @@ function painelGestor() {
    ${dev.length ? `<div class="item"><div class="grow">${dev.length} devolução(ões) aguardando decisão</div><button class="btn s p" data-a="go" data-r="solic">Decidir</button></div>` : ''}
    ${trg.length ? `<div class="item"><div class="grow">${trg.length} troca(s) aguardando aprovação</div><button class="btn s p" data-a="go" data-r="solic">Ver</button></div>` : ''}
    ${fxr.length ? `<div class="item"><div class="grow">${fxr.length} escala(s) fixa(s) pendente(s) ou recusada(s)</div><button class="btn s" data-a="go" data-r="fixas">Ver</button></div>` : ''}
-   ${aconf.length ? `<div class="item"><div class="grow">${aconf.length} plantão(ões) ainda não confirmado(s)${aconf.some(p => p.prazo < Date.now()) ? ' — <span class="chip bad">há prazo vencido</span>' : ''}</div><button class="btn s" data-a="go" data-r="solic">Ver</button></div>` : ''}
+   ${aconf.length ? `<div class="item"><div class="grow">${aconf.length} plantão(ões) ainda não confirmado(s)${aconf.some(p => p.prazo && p.prazo <= Date.now()) ? ` — <span class="chip bad">${aconf.filter(p => p.prazo && p.prazo <= Date.now()).length} com prazo vencido</span>` : ''}</div><button class="btn s" data-a="go" data-r="solic">Ver</button></div>` : ''}
    ${!dev.length && !trg.length && !fxr.length && !aconf.length ? '<div class="empty">Tudo em dia.</div>' : ''}</div></div>`;
 }
 function cobertura(esc, m) {
@@ -410,6 +447,7 @@ V.gofertas = function () {
   <div class="card"><h3>2. Publicar para o grupo</h3><p class="mut">${rasc.length} turno(s) em rascunho · ${rasc.reduce((a, o) => a + o.vagas, 0)} vaga(s). Ao publicar, os ${membros(esc).length} plantonistas com conta são avisados e a contagem regressiva começa.</p>
    <label for="gprazo">Prazo de candidatura (dias)</label><input id="gprazo" type="number" min="0.01" step="0.5" value="${S.config.diasOferta}">
    <div class="row" style="margin-top:12px"><button class="btn pk" data-a="publicar" ${rasc.length ? '' : 'disabled'}>Publicar ${rasc.length} rascunho(s)</button><button class="btn d" data-a="limparRasc" ${rasc.length ? '' : 'disabled'}>Descartar rascunhos</button></div>
+   ${ab.length ? `<div class="row" style="margin-top:10px"><button class="btn s pk" data-a="zapOfertas" data-id="${esc.id}" data-m="${ui.mes}">Avisar no WhatsApp</button></div>` : ''}
    ${ab.length ? `<div class="note">${ab.length} oferta(s) abertas neste mês. <button class="btn s" data-a="encerrarTodas">Encerrar todas agora</button></div>` : ''}</div></div>
   <p class="mut">Ajuste vagas dia a dia com − / +. Tracejado = rascunho · azul = aberta · rosa = em sorteio · cheio = encerrada.</p>
   <div class="cal">${diasMes(ui.mes).map(d => {
@@ -444,8 +482,10 @@ V.solic = function () {
   const dev = S.plantoes.filter(p => p.status === 'devolucao' && inE(p));
   const trg = S.trocas.filter(t => t.status === 'aguardando_gestor' && inE(t));
   const tra = S.trocas.filter(t => inE(t) && t.status !== 'aguardando_gestor').slice(0, 20);
-  const ac = S.plantoes.filter(p => p.status === 'a_confirmar' && inE(p)).sort((a, b) => a.prazo - b.prazo);
+  const acAll = S.plantoes.filter(p => p.status === 'a_confirmar' && inE(p)).sort((a, b) => a.prazo - b.prazo);
+  const venc = acAll.filter(p => p.prazo && p.prazo <= Date.now()), ac = acAll.filter(p => !venc.includes(p));
   return `<div class="title"><h2>Solicitações</h2></div>
+  ${venc.length ? `<div class="card" style="border-color:var(--pink)"><h3>Confirmação vencida (${venc.length})</h3><p class="mut">O plantonista não confirmou no prazo. A vaga só é liberada se você decidir. Ele ainda pode confirmar até lá.</p>${venc.map(p => pRow(p, `<button class="btn s pk" data-a="liberarVencido" data-id="${p.id}">Liberar e reofertar</button>`, true)).join('')}</div>` : ''}
   <div class="card"><h3>Devoluções</h3>${dev.map(p => pRow(p, '', true) + `<div class="note">Justificativa: ${e(p.devolucao?.just)} <span class="mut">(${fdt(p.devolucao?.em)})</span></div><div class="row" style="margin-bottom:10px"><button class="btn s p" data-a="devAceitar" data-id="${p.id}">Aceitar e reofertar a vaga</button><button class="btn s" data-a="devAceitarSem" data-id="${p.id}">Aceitar sem reofertar</button><button class="btn s d" data-a="devRecusar" data-id="${p.id}">Recusar</button></div>`).join('') || '<div class="empty">Nenhuma devolução pendente.</div>'}</div>
   <div class="card"><h3>Trocas aguardando aprovação</h3>${trg.map(t => trocaRow(t, `<button class="btn s p" data-a="trocaAprovar" data-id="${t.id}">Aprovar</button><button class="btn s d" data-a="trocaNegar" data-id="${t.id}">Negar</button>`)).join('') || `<div class="empty">Nenhuma. ${S.config.trocaExigeGestor ? '' : '(Hoje as trocas valem com o aceite dos dois plantonistas; o gestor recebe o registro. O administrador pode exigir aprovação do gestor.)'}</div>`}</div>
   <div class="card"><h3>Confirmações pendentes</h3>${ac.map(p => pRow(p, '', true)).join('') || '<div class="empty">Todos confirmaram.</div>'}</div>
@@ -458,7 +498,7 @@ V.aval = function () {
   return `<div class="title"><h2>Avaliações</h2><div class="row">${es}<div style="min-width:200px">${sel('selTrim', tAll.map(t => [t, trimTxt(t)]), ui.trim, 'data-c="trim"')}</div></div></div>
   <p class="mut"><b>Visível apenas para gestores e administrador</b> — os plantonistas não veem notas nem avaliações. Critérios: ${S.config.criterios.map(c => `${e(c.nome)} (×${c.peso})`).join(', ')}. A nota vigente é a da avaliação mais recente; sem avaliação vale ${n1(S.config.notaPadrao)}.</p>
   <div class="card"><div class="scroll"><table><thead><tr><th>Plantonista</th><th class="r">Nota vigente</th><th class="r">Peso no sorteio</th>${ts.map(t => `<th class="r">${t.replace('-', ' ')}</th>`).join('')}<th></th></tr></thead><tbody>
-  ${membros(esc).map(u => { const n = nota(u.id, esc.id); return `<tr><td><b>${e(u.nome)}</b><div class="mut">${e(regTxt(u))}</div></td><td class="r"><b>${n1(n)}</b></td><td class="r">${peso(n).toFixed(2)}</td>${ts.map(t => { const a = S.avaliacoes.find(x => x.userId === u.id && x.escalaId === esc.id && x.periodo === t); return `<td class="r">${a ? n1(a.nota) : '—'}</td>` }).join('')}<td class="r"><button class="btn s p" data-a="avaliar" data-u="${u.id}">${S.avaliacoes.some(x => x.userId === u.id && x.escalaId === esc.id && x.periodo === ui.trim) ? 'Reavaliar' : 'Avaliar'}</button></td></tr>` }).join('') || '<tr><td colspan="7" class="empty">Grupo sem plantonistas com conta.</td></tr>'}
+  ${membros(esc).map(u => { const n = nota(u.id, esc.id); return `<tr><td><b>${e(u.nome)}</b><div class="mut">${e(regTxt(u))}</div></td><td class="r"><b>${n1(n)}</b></td><td class="r">${peso(n).toFixed(2)}</td>${ts.map(t => { const a = S.avaliacoes.find(x => x.userId === u.id && x.escalaId === esc.id && x.periodo === t); return `<td class="r">${a ? n1(a.nota) : '—'}</td>` }).join('')}<td class="r">${u.id === me.id ? '<span class="mut">não pode se autoavaliar</span>' : `<button class="btn s p" data-a="avaliar" data-u="${u.id}">${S.avaliacoes.some(x => x.userId === u.id && x.escalaId === esc.id && x.periodo === ui.trim) ? 'Reavaliar' : 'Avaliar'}</button>`}</td></tr>` }).join('') || '<tr><td colspan="7" class="empty">Grupo sem plantonistas com conta.</td></tr>'}
   </tbody></table></div></div>`;
 };
 V.escalas = function () {
@@ -552,7 +592,10 @@ async function gerarPDF() {
 const O = id => S.ofertas.find(x => x.id === id), P = id => S.plantoes.find(x => x.id === id);
 const turnoRow = (esc, d, tid) => { const t = TP(tid); return { escala_id: esc.id, data: d, turno_id: tid, inicio: t.inicio, horas: t.horas, periodo: t.periodo } };
 const A = {
-  go: d => { route = d.r; if (d.r === 'gofertas' || d.r === 'mapa' || d.r === 'meus' || d.r === 'calc') ui.mes = null; render(); window.scrollTo(0, 0) },
+  go: d => { if ($('#modal').classList.contains('on')) { $('#modal').classList.remove('on'); $('#mbox').innerHTML = ''; mSubmit = null } irPara(d.r, d.m); ui.mes = null; render(); window.scrollTo(0, 0) },
+  modo: d => { setModo(d.m); route = 'painel'; ui.mes = null; render(); window.scrollTo(0, 0) },
+  menu: () => menuCelular(),
+  mais: (d, b) => { const mm = b.nextElementSibling; const ab = mm.hidden; mm.hidden = !ab; b.setAttribute('aria-expanded', String(ab)); if (ab) mm.querySelector('button')?.focus() },
   sair: async () => { await sb.auth.signOut(); me = null; S = null; render() },
   fechar: () => fechar(),
   mes: d => {
@@ -621,12 +664,17 @@ const A = {
   publicar: () => {
     const esc = ES(ui.esc); const dias = Number(val('gprazo')) || S.config.diasOferta; const now = Date.now(); const fecha = new Date(now + dias * DAY).toISOString();
     const rs = S.ofertas.filter(o => o.escalaId === esc.id && mesDe(o.data) === ui.mes && o.status === 'rascunho' && o.vagas > 0);
-    run(async () => {
+    const mes = ui.mes;
+    okRun(async () => {
       await q(sb.from('ofertas').update({ status: 'aberta', abre_em: new Date(now).toISOString(), fecha_em: fecha }).in('id', rs.map(o => o.id)));
-      await notificar(membros(esc).map(u => u.id), `[${esc.nome}] ${rs.length} turno(s) ofertado(s) para ${mesTxt(ui.mes)}. Candidaturas até ${fdt(now + dias * DAY)}.`);
-      registrar(`Ofertas publicadas: ${esc.nome} ${ui.mes} (${rs.length})`)
-    }, 'Ofertas publicadas para o grupo')
+      await notificar(membros(esc).map(u => u.id), `[${esc.nome}] ${rs.length} turno(s) ofertado(s) para ${mesTxt(mes)}. Candidaturas até ${fdt(now + dias * DAY)}.`);
+      registrar(`Ofertas publicadas: ${esc.nome} ${mes} (${rs.length})`)
+    }).then(ok => {
+      if (!ok) return;
+      modal(`<h3>Ofertas publicadas</h3><p>O grupo da escala <b>${e(esc.nome)}</b> já recebeu o aviso dentro do app (não sai e-mail para ofertas). Se quiser, avise também no grupo do WhatsApp:</p><textarea rows="6" readonly>${e(zapOfertasTxt(esc, mes))}</textarea><div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-a="fechar">Agora não</button><button class="btn pk" data-a="zapOfertas" data-id="${esc.id}" data-m="${mes}">Avisar no WhatsApp</button></div>`)
+    })
   },
+  zapOfertas: d => { const esc = ES(d.id); window.open('https://wa.me/?text=' + encodeURIComponent(zapOfertasTxt(esc, d.m)), '_blank', 'noopener'); registrar(`Ofertas avisadas no WhatsApp: ${esc.nome} ${d.m}`) },
   limparRasc: () => run(() => q(sb.from('ofertas').delete().eq('escala_id', ui.esc).eq('status', 'rascunho').gte('data', ui.mes + '-01').lte('data', diasMes(ui.mes).pop()))),
   slotAdd: d => run(() => q(sb.from('ofertas').insert({ ...turnoRow(ES(ui.esc), d.d, d.t), vagas: 1, status: 'rascunho' }))),
   slotMais: d => { const o = O(d.id); run(() => q(sb.from('ofertas').update({ vagas: o.vagas + 1 }).eq('id', o.id))) },
@@ -668,10 +716,13 @@ const A = {
       await notificar([f.userId], `O gestor cancelou sua escala fixa (${vigTxt(f)}). Os plantões futuros dela foram liberados.`); registrar(`Fixa cancelada: ${nome(f.userId)}`)
     }, 'Escala fixa cancelada')
   },
+  liberarVencido: d => { const p = P(d.id); modal(`<h3>Liberar e reofertar</h3><p>${e(nome(p.userId))} não confirmou <b>${fdata(p.data)} · ${turnoTxt(p)}</b> no prazo.</p><p class="mut">O plantão sai da escala dele, ele é avisado, e a vaga volta a ser ofertada para o grupo${ini(p) - Date.now() > H ? '' : ' (o plantão começa em menos de 1 hora, então não haverá nova oferta)'}.</p>${btns(`<button class="btn pk" data-a="liberarSim" data-id="${p.id}">Liberar e reofertar</button>`)}`) },
+  liberarSim: d => { fechar(); run(() => rpc('liberar_vencido', { p: d.id, reofertar: true }), 'Vaga liberada e reofertada') },
   devAceitar: d => run(() => rpc('decidir_devolucao', { p: d.id, aceitar: true, reofertar: true }), 'Devolução aceita — vaga reofertada'),
   devAceitarSem: d => run(() => rpc('decidir_devolucao', { p: d.id, aceitar: true, reofertar: false }), 'Devolução aceita'),
   devRecusar: d => modal(`<h3>Recusar devolução</h3><form id="mform"><label for="dm">Motivo (o plantonista verá)</label><textarea id="dm" rows="3" required></textarea>${btns('<button class="btn d">Recusar</button>')}</form>`, () => { const m = val('dm').trim(); fechar(); run(() => rpc('decidir_devolucao', { p: d.id, aceitar: false, reofertar: false, mot: m }), 'Devolução recusada') }),
   avaliar: d => {
+    if (d.u === me.id) return toast('Ninguém pode avaliar a si mesmo');
     const u = U(d.u), esc = ES(ui.esc); const a = S.avaliacoes.find(x => x.userId === u.id && x.escalaId === esc.id && x.periodo === ui.trim) || avUlt(u.id, esc.id);
     modal(`<h3>Avaliar ${e(u.nome)}</h3><p class="mut">${e(esc.nome)} · ${trimTxt(ui.trim)}. Notas de 0 a 10. Visível só para gestores e administrador.</p><form id="mform">${S.config.criterios.map(c => `<label for="cr_${e(c.id)}">${e(c.nome)} <span class="mut">(peso ${c.peso})</span> — <b id="crv_${e(c.id)}">${n1(a?.criterios?.[c.id] ?? 7)}</b></label><input type="range" id="cr_${e(c.id)}" min="0" max="10" step="0.5" value="${a?.criterios?.[c.id] ?? 7}" data-c="cr">`).join('')}
     <label for="cro">Observações internas</label><textarea id="cro" rows="2">${e(a && a.periodo === ui.trim ? a.obs : '')}</textarea>
@@ -751,7 +802,9 @@ function atualizarContagens() { document.querySelectorAll('[data-cd]').forEach(e
 /* ---------- eventos ---------- */
 document.addEventListener('click', ev => { const b = ev.target.closest('[data-a]'); if (!b) return; const f = A[b.dataset.a]; if (f) { ev.preventDefault(); f(b.dataset, b) } });
 $('#modal').addEventListener('click', ev => { if (ev.target.id === 'modal') fechar() });
-document.addEventListener('keydown', ev => { if (ev.key === 'Escape' && $('#modal').classList.contains('on')) fechar() });
+document.addEventListener('click', ev => { if (!ev.target.closest('.mais')) document.querySelectorAll('.mais-menu').forEach(x => { if (!x.hidden) { x.hidden = true; x.previousElementSibling.setAttribute('aria-expanded', 'false') } }) }, true);
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') document.querySelectorAll('.mais-menu').forEach(x => { x.hidden = true }); if (ev.key === 'Escape' && $('#modal').classList.contains('on')) fechar() });
 document.addEventListener('submit', async ev => {
   ev.preventDefault(); const id = ev.target.id;
   if (id === 'flogin') {
@@ -809,13 +862,20 @@ async function entrar(session) {
     const prof = await q(sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle());
     if (!prof) { await sb.auth.signOut(); toast('Cadastro não encontrado. Use "Primeiro acesso" com o e-mail convidado.'); return }
     if (!prof.ativo) { await sb.auth.signOut(); toast('Seu acesso está desativado. Fale com o administrador.'); return }
-    me = prof; await sb.rpc('processar_vencidas'); await carregar(); render();
+    me = prof; await sb.rpc('processar_vencidas'); await carregar();
+    try { ui.modo = localStorage.getItem('modo') || 'gestao' } catch (x) { }
+    if (rotaPend) { irPara(rotaPend); ui.mes = null } rotaPend = null;
+    render();
   } catch (x) { console.error(x); toast(msgErro(x)) }
 }
 // link do e-mail de convite: ...#convite=EMAIL abre o "Primeiro acesso" já preenchido
-let convitePend = null;
+let convitePend = null, rotaPend = null;
+const ROTA_HASH = /^#(meus|trocas|ofertas|solic|painel|notifs)$/;
+{ const r = location.hash.match(ROTA_HASH); if (r) { rotaPend = r[1]; history.replaceState(null, '', location.pathname + location.search) } }
 { const m = location.hash.match(/(?:^#|&)convite=([^&]+)/); if (m) { try { convitePend = decodeURIComponent(m[1]).trim().toLowerCase() } catch (x) { } history.replaceState(null, '', location.pathname + location.search) } }
 window.addEventListener('hashchange', () => {
+  const r = location.hash.match(ROTA_HASH);
+  if (r) { history.replaceState(null, '', location.pathname + location.search); if (me && S) { irPara(r[1]); ui.mes = null; render() } else rotaPend = r[1]; return }
   const m = location.hash.match(/(?:^#|&)convite=([^&]+)/); if (!m) return;
   history.replaceState(null, '', location.pathname + location.search);
   if (me || !sb) return; let em = ''; try { em = decodeURIComponent(m[1]).trim().toLowerCase() } catch (x) { return }

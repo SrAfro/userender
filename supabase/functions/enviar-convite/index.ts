@@ -26,6 +26,7 @@ const resp = (status: number, body: Record<string, unknown>) =>
 const erro = (status: number, codigo: string, message: string, extra: Record<string, unknown> = {}) =>
   resp(status, { error: codigo, message, ...extra });
 
+const LOGO_EMAIL = "https://userende.app/assets/email-cabecalho.png";
 const esc = (s: unknown) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 const PAPEL: Record<string, string> = { admin: "Administrador", gestor: "Gestor de escala", plantonista: "Plantonista" };
@@ -97,7 +98,7 @@ Deno.serve(async (req) => {
     db.from("config").select("dados").eq("id", 1).maybeSingle(),
     db.from("convite_envios").select("enviado_em, envios").eq("email", email).maybeSingle(),
   ]);
-  const appNome = String(cfg?.dados?.appNome ?? "Escalas de Plantão");
+  const appNome = String(cfg?.dados?.appNome ?? "Rendê");
 
   // 4) Limite: 1 envio a cada 5 minutos por e-mail (reserva atômica no banco)
   const { data: reservado, error: re } = await db.rpc("reservar_envio_convite", { endereco: email });
@@ -126,16 +127,16 @@ Deno.serve(async (req) => {
   const html = `<!DOCTYPE html><html lang="pt-BR"><body style="margin:0;background:#f4f8fc;font-family:Arial,Helvetica,sans-serif;color:#0a2540">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f8fc;padding:24px 0"><tr><td align="center">
 <table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#ffffff;border-radius:12px;overflow:hidden">
-<tr><td style="background:#0a2540;color:#ffffff;padding:20px 24px;font-size:20px">${esc(appNome)}</td></tr>
+<tr><td style="background:#ffffff;padding:16px 24px 12px;border-bottom:4px solid #1050E0"><img src="${LOGO_EMAIL}" width="195" height="80" alt="Rendê" style="display:block;border:0;outline:none;text-decoration:none;font-family:Arial,Helvetica,sans-serif;font-size:30px;font-weight:700;line-height:80px;color:#1050E0;background:#ffffff"><div style="font-size:13px;color:#4f6478;margin-top:4px">Escalas de plantão</div></td></tr>
 <tr><td style="padding:24px">
 <p style="margin:0 0 12px;font-size:16px">Olá!</p>
 <p style="margin:0 0 16px;font-size:16px"><b>${esc(quem)}</b> convidou você para usar o ${esc(appNome)}.</p>
 <table role="presentation" cellpadding="0" cellspacing="0" style="font-size:15px;margin:0 0 20px">
 ${linha("Perfil", PAPEL[papel] ?? papel)}${escTxt ? linha("Escala", escTxt) : ""}${linha("Seu e-mail", email)}
 </table>
-<p style="margin:0 0 20px"><a href="${esc(link)}" style="display:inline-block;background:#ff4f9a;color:#ffffff;text-decoration:none;font-weight:700;padding:14px 22px;border-radius:8px;font-size:16px">Criar minha conta</a></p>
+<p style="margin:0 0 20px"><a href="${esc(link)}" style="display:inline-block;background:#1050E0;color:#ffffff;text-decoration:none;font-weight:700;padding:14px 22px;border-radius:8px;font-size:16px">Criar minha conta</a></p>
 <p style="margin:0 0 8px;font-size:13px;color:#4f6478">Use este mesmo e-mail e crie sua própria senha. Se o botão não funcionar, copie o endereço:</p>
-<p style="margin:0 0 16px;font-size:13px;word-break:break-all"><a href="${esc(link)}" style="color:#0a66c2">${esc(link)}</a></p>
+<p style="margin:0 0 16px;font-size:13px;word-break:break-all"><a href="${esc(link)}" style="color:#1050E0">${esc(link)}</a></p>
 <p style="margin:0;font-size:12px;color:#8094a8">Se você não esperava este convite, ignore esta mensagem.</p>
 </td></tr></table></td></tr></table></body></html>`;
 

@@ -51,7 +51,27 @@ Ao convidar alguém (em **Usuários** ou ao adicionar e-mails no grupo de uma es
 
 A senha fica só nos Secrets do Supabase, nunca no código. Se o e-mail falhar, o convite continua valendo: o app avisa e oferece **Reenviar e-mail** ou **Enviar pelo WhatsApp**. Cada e-mail pode receber no máximo um envio a cada 5 minutos.
 
-### 6. Primeiro acesso
+### 6. Avisos por e-mail (Edge Function `enviar-avisos`)
+Só recebe e-mail quem precisa agir:
+- **Resultado das ofertas**: só para quem se candidatou. O contemplado recebe o prazo e o botão para confirmar; os outros recebem "não contemplado".
+- **Alocação direta, troca ou repasse proposto e escala fixa proposta**: para o plantonista envolvido.
+- **Lembrete 24h antes do prazo de confirmação**: para o plantonista.
+- **Confirmação vencida**: para o plantonista e para o gestor, que decide se libera a vaga.
+
+**Ofertas publicadas não geram e-mail**: o grupo recebe o aviso dentro do app. Logo depois de publicar, o gestor tem o botão **Avisar no WhatsApp**, com a mensagem pronta (escala, mês, vagas, prazo e link).
+
+Avisos da mesma pessoa criados com poucos minutos de diferença vão num só e-mail. Por exemplo, se várias ofertas encerram juntas, cada candidato recebe um único e-mail com todos os resultados. Os e-mails nunca trazem notas, pesos ou chances do sorteio.
+
+1. Em **Database → Extensions**, ative **pg_cron** e **pg_net**. Depois rode o `schema.sql` de novo.
+2. Em **Edge Functions → Deploy a new function → Via Editor**, use o nome `enviar-avisos`, cole [`supabase/functions/enviar-avisos/index.ts`](supabase/functions/enviar-avisos/index.ts) e publique. **Desligue "Verify JWT"** nesta função: ela é protegida por uma senha interna que o banco envia sozinho.
+3. Os secrets são os mesmos da `enviar-convite` (`SMTP_*` e `APP_URL`); não há nada novo para cadastrar.
+4. No **SQL Editor**, rode uma vez:
+   ```sql
+   update public.sistema set funcoes_url = 'https://rmtgyeijtwltvthcdnyo.supabase.co/functions/v1' where id = 1;
+   ```
+   A partir daí, o banco chama a função a cada 2 minutos.
+
+### 7. Primeiro acesso
 1. Abra o link e clique em **Primeiro acesso**. O **primeiro cadastro vira administrador**.
 2. Em **Configurações**, confira os turnos, os critérios de avaliação e o viés do sorteio.
 3. Em **Usuários → Convidar**, cadastre o e-mail dos gestores.
@@ -64,6 +84,9 @@ A senha fica só nos Secrets do Supabase, nunca no código. Se o e-mail falhar, 
 - **Escala**: criada uma vez (nome, setor, turnos, gestor e grupo) e vale para todos os meses.
 - **Ofertas**: o gestor gera e publica a cada mês em **Ofertar plantões**. A tela já vem preenchida com as vagas e os dias usados da última vez.
 - **Escala fixa contínua**: o plantonista aceita uma vez e os meses seguintes são reservados sozinhos (sempre 2 meses à frente), até o gestor cancelar. As datas reservadas já saem descontadas das vagas ofertadas. Também existe a opção "Só este mês".
+- **Confirmação**: o prazo nunca passa do início do plantão. Em **Meus plantões** aparece no topo tudo o que falta confirmar, de qualquer mês. Se o prazo vencer, o plantonista e o gestor são avisados, e a vaga aparece em destaque em **Solicitações** com o botão **Liberar e reofertar**. Nada é liberado sozinho.
+- **Avaliações**: ninguém avalia a si mesmo, nem administrador nem gestor. O banco também bloqueia.
+- **Menu**: quem é gestor ou administrador e também está no grupo de uma escala alterna entre **Gestão** e **Meus plantões** no topo. No celular, tudo fica no botão **Menu**.
 - **Valor do plantão**: cada plantonista informa quanto recebe por plantão em cada escala (na primeira vez que confirma ou se candidata, ou na **Calculadora**). O valor fica gravado para os próximos meses e **só ele vê**, nem gestor nem administrador.
 
 ---
@@ -82,6 +105,7 @@ O sorteio ponderado escolhe os contemplados usando esses pesos. Antes, são excl
 | `config.js` | endereço e chave pública do Supabase |
 | `supabase/schema.sql` | tabelas, regras de segurança e funções (sorteio, trocas, devoluções…) |
 | `supabase/functions/enviar-convite/index.ts` | Edge Function que envia o e-mail de convite |
+| `supabase/functions/enviar-avisos/index.ts` | Edge Function que envia os avisos por e-mail |
 | `CNAME` | domínio `userende.app` (criado pelo GitHub — não apagar) |
 
 ## Backup

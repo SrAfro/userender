@@ -1,5 +1,5 @@
 -- =====================================================================
---  Escalas de Plantão — banco de dados (Supabase / PostgreSQL)
+--  Rendê · Escalas de plantão — banco de dados (Supabase / PostgreSQL)
 --  Rode este arquivo inteiro no Supabase: SQL Editor → New query → Run.
 --  Pode ser rodado de novo sem perder dados (é idempotente).
 -- =====================================================================
@@ -14,7 +14,7 @@ create table if not exists public.config (
   dados jsonb not null
 );
 insert into public.config (id, dados) values (1, '{
-  "appNome": "Escalas de Plantão",
+  "appNome": "Rendê",
   "diasOferta": 5, "horasConfirmacao": 48, "vies": 1, "notaPadrao": 7,
   "trocaExigeGestor": false, "diasReoferta": 2,
   "criterios": [
@@ -32,6 +32,9 @@ insert into public.config (id, dados) values (1, '{
     {"id":"N6","nome":"6h noite","inicio":"19:00","horas":6,"periodo":"N"},
     {"id":"MD6","nome":"6h madrugada","inicio":"01:00","horas":6,"periodo":"N"}]
 }') on conflict (id) do nothing;
+-- Marca Rendê: atualiza o nome antigo já gravado (não mexe se o administrador escolheu outro nome)
+update public.config set dados = jsonb_set(dados, '{appNome}', '"Rendê"')
+  where id = 1 and coalesce(dados->>'appNome', 'Escalas de Plantão') = 'Escalas de Plantão';
 
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
@@ -199,6 +202,32 @@ create table if not exists public.logs (
 alter table public.fixas add column if not exists continua boolean not null default false; -- true = repete todo mês até ser cancelada
 alter table public.fixas add column if not exists gerado_ate text;                          -- último mês (AAAA-MM) já reservado
 alter table public.escalas add column if not exists padrao_oferta jsonb;                    -- vagas/dias usados na última geração de ofertas
+
+alter table public.plantoes add column if not exists lembrete_em timestamptz; -- lembrete de confirmação (24h antes do prazo) já enviado
+alter table public.plantoes add column if not exists vencido_em timestamptz;  -- aviso de prazo de confirmação vencido já enviado
+
+-- Fila de avisos por e-mail (enviada pela Edge Function enviar-avisos, agrupando avisos próximos)
+create table if not exists public.email_fila (
+  id bigserial primary key,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  assunto text not null,
+  texto text not null,
+  rota text not null default 'painel',
+  criado_em timestamptz not null default now(),
+  lock_em timestamptz,
+  enviado_em timestamptz,
+  tentativas int not null default 0,
+  erro text
+);
+create index if not exists email_fila_pendentes on public.email_fila (user_id, criado_em) where enviado_em is null;
+
+-- Configuração interna (o app não lê): endereço das Edge Functions e senha usada pelo agendamento
+create table if not exists public.sistema (
+  id int primary key default 1 check (id = 1),
+  avisos_token text not null default replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''),
+  funcoes_url text
+);
+insert into public.sistema (id) values (1) on conflict (id) do nothing;
 
 -- Controle dos e-mails de convite (escrito só pela Edge Function enviar-convite)
 create table if not exists public.convite_envios (
@@ -636,6 +665,12 @@ begin
     select c.user_id, 'Não foi desta vez: ' || public.fdata(x.data) || ' · ' || public.turno_txt(x.horas, x.periodo, x.inicio) || ' (' || nesc || ')' ||
            case when nvalid > x.vagas then ' — vaga definida por sorteio.' else '.' end
     from candidaturas c where c.oferta_id = o and not (c.user_id = any(esc));
+  -- e-mail só para quem se candidatou (o contemplado recebe pelo aviso do plantão, com prazo para confirmar)
+  insert into email_fila (user_id, assunto, texto, rota)
+    select c.user_id, 'Resultado: não contemplado em ' || public.fdata(x.data),
+           'Não foi desta vez: o plantão ' || public.fdata(x.data) || ' · ' || public.turno_txt(x.horas, x.periodo, x.inicio) || ' (' || nesc || ') ficou com outro colega.', 'ofertas'
+    from candidaturas c join profiles p on p.id = c.user_id
+    where c.oferta_id = o and p.ativo and not (c.user_id = any(esc));
   perform public.notificar_gestores(x.escala_id, 'Oferta ' || public.fdata(x.data) || ' ' || public.turno_txt(x.horas, x.periodo, x.inicio) || ' encerrada: ' ||
     coalesce(array_length(esc,1),0) || '/' || x.vagas || ' vaga(s) preenchida(s)' || case when nvalid > x.vagas then ' por sorteio' else '' end || '.');
   insert into logs (por, texto) values (auth.uid(), 'Oferta encerrada ' || nesc || ' ' || x.data || ' ' || x.turno_id ||
@@ -703,6 +738,220 @@ language sql security definer set search_path = public as $$
   select exists (select 1 from x)
 $$;
 
+-- ---------------------------------------------------------------------
+-- Avisos por e-mail e prazos de confirmação
+-- ---------------------------------------------------------------------
+create or replace function public.inicio_tz(d date, i time) returns timestamptz
+language sql stable as $$ select (d + i) at time zone 'America/Fortaleza' $$;
+
+create or replace function public.prazo_txt(t timestamptz) returns text
+language sql stable as $$ select to_char(t at time zone 'America/Fortaleza', 'DD/MM "às" HH24:MI') $$;
+
+create or replace function public.plantao_desc(p public.plantoes) returns text
+language sql stable security definer set search_path = public as $$
+  select public.fdata(p.data) || ' · ' || public.turno_txt(p.horas, p.periodo, p.inicio) || ' (' || (select nome from escalas where id = p.escala_id) || ')'
+$$;
+
+-- Põe um aviso na fila de e-mail (nunca inclua notas, pesos ou chances do sorteio)
+create or replace function public.enfileirar_email(u uuid, a_assunto text, a_texto text, a_rota text default 'painel') returns void
+language sql security definer set search_path = public as $$
+  insert into email_fila (user_id, assunto, texto, rota)
+  select p.id, a_assunto, a_texto, a_rota from profiles p where p.id = u and p.ativo
+$$;
+
+create or replace function public.email_gestores(e uuid, a_assunto text, a_texto text, a_rota text default 'solic') returns void
+language sql security definer set search_path = public as $$
+  insert into email_fila (user_id, assunto, texto, rota)
+  select x.id, a_assunto, '[' || (select nome from escalas where id = e) || '] ' || a_texto, a_rota from (
+    select g.user_id as id from escala_gestores g join profiles p on p.id = g.user_id where g.escala_id = e and p.ativo
+    union
+    select id from profiles where papel = 'admin' and ativo and not exists (
+      select 1 from escala_gestores g join profiles p on p.id = g.user_id where g.escala_id = e and p.ativo)) x
+$$;
+
+-- Prazo de confirmação: nunca depois do início do plantão; reinicia lembrete/vencimento quando muda
+create or replace function public.plantao_prazo() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare ini timestamptz := public.inicio_tz(new.data, new.inicio);
+begin
+  if new.prazo is not null and new.prazo > ini then new.prazo := ini; end if;
+  if tg_op = 'INSERT' or new.prazo is distinct from old.prazo or (new.status = 'a_confirmar' and old.status is distinct from 'a_confirmar') then
+    new.vencido_em := null;
+    -- prazo curto (até 24h): o aviso inicial já serve, não manda lembrete
+    new.lembrete_em := case when new.prazo is not null and new.prazo - now() <= interval '24 hours' then now() end;
+  end if;
+  return new;
+end $$;
+drop trigger if exists plantao_prazo on public.plantoes;
+create trigger plantao_prazo before insert or update on public.plantoes
+  for each row execute function public.plantao_prazo();
+
+-- E-mail: plantão contemplado na oferta ou alocação direta
+create or replace function public.plantao_aviso() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare d text := public.plantao_desc(new);
+begin
+  if new.status <> 'a_confirmar' or new.origem not in ('oferta', 'direta') then return null; end if;
+  perform public.enfileirar_email(new.user_id,
+    case when new.origem = 'oferta' then 'Resultado: você ficou com o plantão de ' else 'Novo plantão na sua escala: ' end || public.fdata(new.data),
+    case when new.origem = 'oferta' then 'Você ficou com o plantão ' else 'O gestor colocou você diretamente no plantão ' end || d || '. ' ||
+    case when new.prazo is not null then 'Confirme até ' || public.prazo_txt(new.prazo) || '.' else 'Confirme no app.' end,
+    'meus');
+  return null;
+end $$;
+drop trigger if exists plantao_aviso on public.plantoes;
+create trigger plantao_aviso after insert on public.plantoes
+  for each row execute function public.plantao_aviso();
+
+-- E-mail: escala fixa proposta
+create or replace function public.fixa_aviso() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare nesc text := (select nome from escalas where id = new.escala_id);
+begin
+  if new.status <> 'pendente' then return null; end if;
+  perform public.enfileirar_email(new.user_id, 'Escala fixa proposta: ' || nesc,
+    coalesce(public.nome_de(new.por), 'O gestor') || ' propôs uma escala fixa para você em ' || nesc || ' (' ||
+    case when new.continua then 'todo mês a partir de ' || public.mes_txt(new.mes) || ', até ser cancelada' else 'só ' || public.mes_txt(new.mes) end ||
+    '). Aceite ou recuse em "Meus plantões".', 'meus');
+  return null;
+end $$;
+drop trigger if exists fixa_aviso on public.fixas;
+create trigger fixa_aviso after insert on public.fixas
+  for each row execute function public.fixa_aviso();
+
+-- E-mail: troca ou repasse proposto
+create or replace function public.troca_aviso() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare a plantoes; b plantoes;
+begin
+  if new.status <> 'pendente' then return null; end if;
+  select * into a from plantoes where id = new.pa;
+  select * into b from plantoes where id = new.pb;
+  perform public.enfileirar_email(new.para,
+    public.nome_de(new.de) || ' propôs ' || case when new.pb is null then 'um repasse' else 'uma troca' end || ' de plantão',
+    public.nome_de(new.de) || case when new.pb is null then ' quer repassar para você o plantão ' || public.plantao_desc(a) || '.'
+      else ' quer trocar o plantão ' || public.plantao_desc(a) || ' pelo seu ' || public.plantao_desc(b) || '.' end ||
+    case when coalesce(new.msg, '') <> '' then ' Mensagem: "' || new.msg || '".' else '' end || ' Aceite ou recuse no app.', 'trocas');
+  return null;
+end $$;
+drop trigger if exists troca_aviso on public.trocas;
+create trigger troca_aviso after insert on public.trocas
+  for each row execute function public.troca_aviso();
+
+-- Ofertas publicadas: só aviso dentro do app (sem e-mail). Remove a versão anterior que mandava e-mail.
+drop trigger if exists ofertas_aviso_ins on public.ofertas;
+drop trigger if exists ofertas_aviso_upd on public.ofertas;
+drop function if exists public.ofertas_aviso_ins();
+drop function if exists public.ofertas_aviso_upd();
+drop function if exists public.avisar_ofertas(uuid, int, int, date, date, timestamptz);
+delete from public.email_fila where enviado_em is null and rota = 'ofertas' and assunto like 'Novos plantões ofertados%';
+
+-- Lembrete 24h antes do prazo e aviso de prazo vencido (não libera a vaga sozinho)
+create or replace function public.verificar_confirmacoes() returns int
+language plpgsql security definer set search_path = public as $$
+declare r plantoes; n int := 0; d text;
+begin
+  for r in select * from plantoes where status = 'a_confirmar' and lembrete_em is null and prazo > now()
+             and prazo <= now() + interval '24 hours' for update skip locked loop
+    update plantoes set lembrete_em = now() where id = r.id;
+    d := public.plantao_desc(r);
+    perform public.notificar(r.user_id, 'Lembrete: confirme o plantão ' || d || ' até ' || public.prazo_txt(r.prazo) || '.');
+    perform public.enfileirar_email(r.user_id, 'Lembrete: confirme seu plantão de ' || public.fdata(r.data),
+      'Falta confirmar o plantão ' || d || '. O prazo termina em ' || public.prazo_txt(r.prazo) || '.', 'meus');
+    n := n + 1;
+  end loop;
+  for r in select * from plantoes where status = 'a_confirmar' and vencido_em is null and prazo <= now() for update skip locked loop
+    update plantoes set vencido_em = now(), hist = hist || public.hist_item('Prazo de confirmação vencido') where id = r.id;
+    d := public.plantao_desc(r);
+    perform public.notificar(r.user_id, 'O prazo para confirmar ' || d || ' venceu. Confirme assim que puder ou fale com o gestor.');
+    perform public.enfileirar_email(r.user_id, 'Prazo de confirmação vencido: ' || public.fdata(r.data),
+      'O prazo para confirmar o plantão ' || d || ' venceu. Confirme assim que puder ou fale com o gestor; a vaga pode ser liberada.', 'meus');
+    perform public.notificar_gestores(r.escala_id, public.nome_de(r.user_id) || ' não confirmou ' || public.fdata(r.data) || ' ' ||
+      public.turno_txt(r.horas, r.periodo, r.inicio) || ' no prazo. Veja em Solicitações.');
+    perform public.email_gestores(r.escala_id, 'Confirmação vencida: ' || public.nome_de(r.user_id) || ', ' || public.fdata(r.data),
+      public.nome_de(r.user_id) || ' não confirmou o plantão ' || d || ' no prazo. Em Solicitações você pode liberar e reofertar a vaga.');
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+-- Gestor libera um plantão com confirmação vencida e reoferta a vaga
+create or replace function public.liberar_vencido(p uuid, reofertar boolean default true) returns void
+language plpgsql security definer set search_path = public as $$
+declare x plantoes; fecha timestamptz; ini timestamptz;
+begin
+  select * into x from plantoes where id = p for update;
+  if x.id is null or not public.gestor_de(x.escala_id) then raise exception 'Sem permissão'; end if;
+  if x.status <> 'a_confirmar' or x.prazo is null or x.prazo > now() then raise exception 'Este plantão não está com a confirmação vencida'; end if;
+  ini := public.inicio_tz(x.data, x.inicio);
+  update plantoes set status = 'devolvido', hist = hist || public.hist_item('Liberado por ' || public.nome_de(auth.uid()) || ': confirmação não feita no prazo') where id = p;
+  perform public.notificar(x.user_id, 'O gestor liberou o plantão ' || public.plantao_desc(x) || ' porque a confirmação não foi feita no prazo.');
+  if reofertar and ini > now() + interval '1 hour' then
+    fecha := least(now() + make_interval(days => coalesce((public.cfg()->>'diasReoferta')::int, 2)), ini - interval '1 hour');
+    insert into ofertas (escala_id, data, turno_id, inicio, horas, periodo, vagas, status, abre_em, fecha_em)
+    values (x.escala_id, x.data, x.turno_id, x.inicio, x.horas, x.periodo, 1, 'aberta', now(), fecha);
+    insert into notifs (user_id, texto)
+      select p2.id, '[' || (select nome from escalas where id = x.escala_id) || '] Vaga reaberta: ' || public.fdata(x.data) || ' · ' || public.turno_txt(x.horas, x.periodo, x.inicio) || '.'
+      from escala_grupo g join profiles p2 on p2.email = g.email where g.escala_id = x.escala_id and p2.id <> x.user_id and p2.ativo;
+  end if;
+  perform public.registrar('Plantão liberado por confirmação vencida: ' || public.nome_de(x.user_id) || ' ' || x.data);
+end $$;
+
+-- Ninguém avalia a si mesmo (nem administrador, nem gestor)
+create or replace function public.avaliacao_guarda() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is not null then
+    if new.user_id = auth.uid() then raise exception 'AUTOAVALIACAO: ninguém pode avaliar a si mesmo'; end if;
+    new.por := auth.uid();
+  end if;
+  if new.por is not null and new.por = new.user_id then raise exception 'AUTOAVALIACAO: ninguém pode avaliar a si mesmo'; end if;
+  return new;
+end $$;
+drop trigger if exists avaliacao_guarda on public.avaliacoes;
+create trigger avaliacao_guarda before insert or update on public.avaliacoes
+  for each row execute function public.avaliacao_guarda();
+
+-- Usadas só pela Edge Function enviar-avisos (com a chave de serviço)
+create or replace function public.pegar_avisos(espera_s int default 120, limite int default 50)
+returns table (id bigint, user_id uuid, email text, nome text, assunto text, texto text, rota text, criado_em timestamptz)
+language plpgsql security definer set search_path = public as $$
+#variable_conflict use_column
+begin
+  return query
+  with prontos as (
+    select f.user_id from email_fila f
+    where f.enviado_em is null and f.tentativas < 5 and (f.lock_em is null or f.lock_em < now() - interval '10 minutes')
+    group by f.user_id having min(f.criado_em) <= now() - make_interval(secs => espera_s) limit limite),
+  pegos as (
+    update email_fila f set lock_em = now() from prontos pr
+    where f.user_id = pr.user_id and f.enviado_em is null and f.tentativas < 5
+      and (f.lock_em is null or f.lock_em < now() - interval '10 minutes')
+    returning f.id, f.user_id, f.assunto, f.texto, f.rota, f.criado_em)
+  select g.id, g.user_id, p.email, p.nome, g.assunto, g.texto, g.rota, g.criado_em
+  from pegos g join profiles p on p.id = g.user_id order by g.user_id, g.criado_em;
+end $$;
+
+create or replace function public.marcar_avisos(ids bigint[], ok boolean, msg text default null) returns void
+language sql security definer set search_path = public as $$
+  update email_fila set enviado_em = case when ok then now() end, lock_em = null,
+    tentativas = tentativas + case when ok then 0 else 1 end, erro = case when ok then null else left(msg, 300) end
+  where id = any(ids)
+$$;
+
+-- Chamada pelo agendamento (pg_cron + pg_net) a cada 2 minutos
+create or replace function public.disparar_avisos() returns void
+language plpgsql security definer set search_path = public as $$
+declare s sistema;
+begin
+  select * into s from sistema where id = 1;
+  if coalesce(s.funcoes_url, '') = '' then return; end if;
+  if not exists (select 1 from email_fila where enviado_em is null and tentativas < 5 and criado_em <= now() - interval '2 minutes') then return; end if;
+  perform net.http_post(url := rtrim(s.funcoes_url, '/') || '/enviar-avisos',
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-avisos-token', s.avisos_token),
+    body := '{}'::jsonb, timeout_milliseconds := 60000);
+end $$;
+
 -- Encerra todas as ofertas com prazo vencido (rodado a cada minuto e sempre que alguém abre o app)
 create or replace function public.processar_vencidas() returns int
 language plpgsql security definer set search_path = public as $$
@@ -712,6 +961,8 @@ begin
     perform public.encerrar_oferta(r.id); n := n + 1;
   end loop;
   perform public.estender_fixas();
+  perform public.verificar_confirmacoes();
+  delete from email_fila where enviado_em < now() - interval '30 days';
   return n;
 end $$;
 
@@ -735,6 +986,8 @@ alter table public.avaliacoes enable row level security;
 alter table public.notifs enable row level security;
 alter table public.logs enable row level security;
 alter table public.convite_envios enable row level security;
+alter table public.email_fila enable row level security;
+alter table public.sistema enable row level security;
 
 do $$ declare r record; begin
   for r in select policyname, tablename from pg_policies where schemaname = 'public' loop
@@ -781,7 +1034,7 @@ create policy gerir on public.plantoes for all to authenticated using (public.ge
 
 create policy ler on public.trocas for select to authenticated using (de = auth.uid() or para = auth.uid() or public.gestor_de(escala_id));
 
-create policy gestor on public.avaliacoes for all to authenticated using (public.gestor_de(escala_id)) with check (public.gestor_de(escala_id));
+create policy gestor on public.avaliacoes for all to authenticated using (public.gestor_de(escala_id)) with check (public.gestor_de(escala_id) and user_id <> auth.uid());
 
 create policy proprio on public.notifs for select to authenticated using (user_id = auth.uid());
 create policy marcar on public.notifs for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
@@ -802,9 +1055,20 @@ revoke execute on function public.novo_usuario() from public, anon, authenticate
 revoke execute on function public.nota_de(uuid, uuid) from public, anon, authenticated;
 revoke execute on function public.gerar_fixa_mes(public.fixas, text) from public, anon, authenticated;
 revoke execute on function public.reservar_envio_convite(text) from public, anon, authenticated;
+revoke all on public.email_fila, public.sistema from anon, authenticated;
+revoke execute on function public.enfileirar_email(uuid, text, text, text) from public, anon, authenticated;
+revoke execute on function public.email_gestores(uuid, text, text, text) from public, anon, authenticated;
+revoke execute on function public.verificar_confirmacoes() from public, anon, authenticated;
+revoke execute on function public.pegar_avisos(int, int) from public, anon, authenticated;
+revoke execute on function public.marcar_avisos(bigint[], boolean, text) from public, anon, authenticated;
+revoke execute on function public.disparar_avisos() from public, anon, authenticated;
 do $$ begin
   grant execute on function public.reservar_envio_convite(text) to service_role;
   grant all on public.convite_envios to service_role;
+  grant all on public.email_fila, public.sistema to service_role;
+  grant usage on sequence public.email_fila_id_seq to service_role;
+  grant execute on function public.pegar_avisos(int, int) to service_role;
+  grant execute on function public.marcar_avisos(bigint[], boolean, text) to service_role;
 exception when undefined_object then raise notice 'papel service_role não existe (fora do Supabase)';
 end $$;
 
@@ -817,6 +1081,8 @@ do $$ begin
   create extension if not exists pg_cron;
   perform cron.unschedule(jobid) from cron.job where jobname = 'processar-ofertas';
   perform cron.schedule('processar-ofertas', '* * * * *', 'select public.processar_vencidas()');
+  perform cron.unschedule(jobid) from cron.job where jobname = 'enviar-avisos';
+  perform cron.schedule('enviar-avisos', '*/2 * * * *', 'select public.disparar_avisos()');
 exception when others then
   raise notice 'pg_cron indisponível (%). O app encerra as ofertas vencidas quando alguém o abre.', sqlerrm;
 end $$;
