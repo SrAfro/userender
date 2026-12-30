@@ -715,6 +715,7 @@ revoke execute on function public.validar_troca(uuid) from public, anon, authent
 revoke execute on function public.notificar(uuid, text) from public, anon, authenticated;
 revoke execute on function public.notificar_gestores(uuid, text) from public, anon, authenticated;
 revoke execute on function public.novo_usuario() from public, anon, authenticated;
+revoke execute on function public.nota_de(uuid, uuid) from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------
 -- Encerramento automático a cada minuto (pg_cron)
