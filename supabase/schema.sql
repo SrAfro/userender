@@ -588,15 +588,15 @@ begin
 
   -- candidatos válidos (ativos e sem conflito de horário)
   create temp table if not exists _cand (uid uuid, nota numeric, peso numeric, chave double precision) on commit drop;
-  delete from _cand;
+  delete from _cand where true;
   insert into _cand
     select c.user_id, public.nota_de(c.user_id, x.escala_id), 0, 0
     from candidaturas c join profiles p on p.id = c.user_id
     where c.oferta_id = o and p.ativo and public.e_membro(c.user_id, x.escala_id)
       and not public.tem_conflito(c.user_id, x.data, x.inicio, x.horas);
-  update _cand set peso = exp(vies * (nota - 5) / 5);
+  update _cand set peso = exp(vies * (nota - 5) / 5) where true;
   -- Efraimidis–Spirakis: chave = U^(1/peso); os maiores ganham
-  update _cand set chave = power(greatest(random(), 1e-12), 1.0 / peso);
+  update _cand set chave = power(greatest(random(), 1e-12), 1.0 / peso) where true;
   select count(*) into nvalid from _cand;
   select coalesce(array_agg(uid order by chave desc), '{}') into esc from (select uid, chave from _cand order by chave desc limit x.vagas) s;
   select coalesce(jsonb_agg(jsonb_build_object('uid', uid, 'nota', nota, 'peso', peso)), '[]') into lst from _cand;
