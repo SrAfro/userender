@@ -195,6 +195,21 @@ create table if not exists public.logs (
   em timestamptz not null default now()
 );
 
+-- Atualizações de versão (podem rodar de novo sem perder dados)
+alter table public.fixas add column if not exists continua boolean not null default false; -- true = repete todo mês até ser cancelada
+alter table public.fixas add column if not exists gerado_ate text;                          -- último mês (AAAA-MM) já reservado
+alter table public.escalas add column if not exists padrao_oferta jsonb;                    -- vagas/dias usados na última geração de ofertas
+
+-- Controle dos e-mails de convite (escrito só pela Edge Function enviar-convite)
+create table if not exists public.convite_envios (
+  email text primary key,
+  enviado_em timestamptz,          -- último envio com sucesso
+  tentativa_em timestamptz,        -- última tentativa (limite de 1 a cada 5 minutos)
+  enviado_por uuid references public.profiles(id) on delete set null,
+  envios int not null default 0,
+  erro text
+);
+
 -- ---------------------------------------------------------------------
 -- Funções auxiliares (permissões)
 -- ---------------------------------------------------------------------
@@ -309,6 +324,7 @@ begin
           coalesce(md->>'conselho',''), coalesce(md->>'registro',''), coalesce(md->>'uf',''));
   insert into user_prefs (user_id) values (new.id) on conflict do nothing;
   delete from convites where email = v_email;
+  delete from convite_envios where email = v_email;
   insert into logs (por, texto) values (new.id, 'Conta criada: ' || v_email || ' (' || pap || ')');
   insert into notifs (user_id, texto)
     select distinct gg.user_id, '[' || e.nome || '] ' || coalesce(md->>'nome', v_email) || ' criou a conta e entrou no grupo.'
@@ -420,13 +436,15 @@ begin
   select * into x from fixas where id = f and user_id = auth.uid();
   if x.id is null or x.status <> 'pendente' then raise exception 'Escala fixa não está pendente'; end if;
   if aceitar then
-    update fixas set status = 'aceita', resp_em = now() where id = f;
+    update fixas set status = 'aceita', resp_em = now(), gerado_ate = mes where id = f;
     update plantoes set status = 'confirmado', hist = hist || public.hist_item('Escala fixa aceita') where fixa_id = f and status = 'pendente_aceite';
-    perform public.notificar_gestores(x.escala_id, public.nome_de(auth.uid()) || ' ACEITOU a escala fixa de ' || x.mes || '.');
+    perform public.notificar_gestores(x.escala_id, public.nome_de(auth.uid()) || ' ACEITOU a escala fixa ' ||
+      case when x.continua then 'contínua (a partir de ' || public.mes_txt(x.mes) || ')' else 'de ' || public.mes_txt(x.mes) end || '.');
+    if x.continua then perform public.estender_fixas(); end if;
   else
     update fixas set status = 'recusada', motivo = mot, resp_em = now() where id = f;
     update plantoes set status = 'recusado', hist = hist || public.hist_item('Escala fixa recusada') where fixa_id = f and status = 'pendente_aceite';
-    perform public.notificar_gestores(x.escala_id, public.nome_de(auth.uid()) || ' RECUSOU a escala fixa de ' || x.mes || '. Motivo: ' || coalesce(mot,''));
+    perform public.notificar_gestores(x.escala_id, public.nome_de(auth.uid()) || ' RECUSOU a escala fixa de ' || public.mes_txt(x.mes) || '. Motivo: ' || coalesce(mot,''));
   end if;
   perform public.registrar('Escala fixa ' || case when aceitar then 'aceita' else 'recusada' end);
 end $$;
@@ -624,6 +642,67 @@ begin
     case when nvalid > x.vagas then ' (sorteio)' else '' end);
 end $$;
 
+-- Escala fixa contínua: reserva os plantões de um mês (AAAA-MM) para uma fixa aceita
+create or replace function public.mes_txt(m text) returns text
+language sql immutable as $$ select substr(m, 6, 2) || '/' || substr(m, 1, 4) $$;
+
+create or replace function public.gerar_fixa_mes(f public.fixas, m text) returns int
+language plpgsql security definer set search_path = public as $$
+declare d date; t jsonb; n int := 0; ini date := to_date(m || '-01', 'YYYY-MM-DD');
+begin
+  select x into t from jsonb_array_elements(public.cfg()->'turnos') x where x->>'id' = f.turno_id;
+  if t is null or not public.e_membro(f.user_id, f.escala_id) then return 0; end if;
+  for d in select g::date from generate_series(ini, (ini + interval '1 month' - interval '1 day'), interval '1 day') g loop
+    if f.tipo = 'semanal' and not (extract(dow from d)::int = any(f.dias)) then continue; end if;
+    if f.tipo = 'intervalo' and (f.inicio is null or d < f.inicio or (d - f.inicio) % greatest(f.intervalo, 1) <> 0) then continue; end if;
+    if exists (select 1 from plantoes where fixa_id = f.id and data = d) then continue; end if;
+    if public.tem_conflito(f.user_id, d, (t->>'inicio')::time, (t->>'horas')::int) then continue; end if;
+    insert into plantoes (escala_id, user_id, data, turno_id, inicio, horas, periodo, origem, fixa_id, status, hist)
+    values (f.escala_id, f.user_id, d, f.turno_id, (t->>'inicio')::time, (t->>'horas')::int, t->>'periodo', 'fixa', f.id,
+            'confirmado', jsonb_build_array(public.hist_item('Reservado pela escala fixa contínua')));
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+-- Estende todas as fixas contínuas aceitas até 2 meses à frente (ou até ate_mes, no máximo 14 meses)
+create or replace function public.estender_fixas(ate_mes text default null) returns int
+language plpgsql security definer set search_path = public as $$
+declare r public.fixas; alvo text; m text; n int; tot int := 0;
+begin
+  alvo := to_char((now() at time zone 'America/Fortaleza') + interval '2 months', 'YYYY-MM');
+  if ate_mes ~ '^\d{4}-\d{2}$' and ate_mes > alvo
+     and ate_mes <= to_char((now() at time zone 'America/Fortaleza') + interval '14 months', 'YYYY-MM') then
+    alvo := ate_mes;
+  end if;
+  for r in select * from fixas where status = 'aceita' and continua and coalesce(gerado_ate, mes) < alvo for update skip locked loop
+    m := coalesce(r.gerado_ate, r.mes); n := 0;
+    while m < alvo loop
+      m := to_char(to_date(m || '-01', 'YYYY-MM-DD') + interval '1 month', 'YYYY-MM');
+      n := n + public.gerar_fixa_mes(r, m);
+    end loop;
+    update fixas set gerado_ate = alvo where id = r.id;
+    if n > 0 then
+      perform public.notificar(r.user_id, '[' || (select nome from escalas where id = r.escala_id) || '] Sua escala fixa contínua reservou '
+        || n || ' plantão(ões) até ' || public.mes_txt(alvo) || '.');
+    end if;
+    tot := tot + n;
+  end loop;
+  return tot;
+end $$;
+grant execute on function public.estender_fixas(text) to authenticated;
+
+-- Convites por e-mail: reserva o envio (no máximo 1 a cada 5 minutos por e-mail). Só a Edge Function usa.
+create or replace function public.reservar_envio_convite(endereco text) returns boolean
+language sql security definer set search_path = public as $$
+  with x as (
+    insert into convite_envios (email, tentativa_em) values (lower(trim(endereco)), now())
+    on conflict (email) do update set tentativa_em = now()
+      where convite_envios.tentativa_em is null or convite_envios.tentativa_em < now() - interval '5 minutes'
+    returning 1)
+  select exists (select 1 from x)
+$$;
+
 -- Encerra todas as ofertas com prazo vencido (rodado a cada minuto e sempre que alguém abre o app)
 create or replace function public.processar_vencidas() returns int
 language plpgsql security definer set search_path = public as $$
@@ -632,6 +711,7 @@ begin
   for r in select id from ofertas where status = 'aberta' and fecha_em <= now() order by fecha_em loop
     perform public.encerrar_oferta(r.id); n := n + 1;
   end loop;
+  perform public.estender_fixas();
   return n;
 end $$;
 
@@ -654,6 +734,7 @@ alter table public.trocas enable row level security;
 alter table public.avaliacoes enable row level security;
 alter table public.notifs enable row level security;
 alter table public.logs enable row level security;
+alter table public.convite_envios enable row level security;
 
 do $$ declare r record; begin
   for r in select policyname, tablename from pg_policies where schemaname = 'public' loop
@@ -709,6 +790,9 @@ create policy enviar on public.notifs for insert to authenticated with check (pu
 create policy admin on public.logs for select to authenticated using (public.e_admin());
 create policy registrar on public.logs for insert to authenticated with check (por = auth.uid());
 
+create policy ler on public.convite_envios for select to authenticated using (
+  public.e_admin() or exists (select 1 from public.escala_grupo g where g.email = convite_envios.email and public.gestor_de(g.escala_id)));
+
 -- Funções internas não podem ser chamadas diretamente pelo app
 revoke execute on function public.efetivar_troca(uuid) from public, anon, authenticated;
 revoke execute on function public.validar_troca(uuid) from public, anon, authenticated;
@@ -716,6 +800,13 @@ revoke execute on function public.notificar(uuid, text) from public, anon, authe
 revoke execute on function public.notificar_gestores(uuid, text) from public, anon, authenticated;
 revoke execute on function public.novo_usuario() from public, anon, authenticated;
 revoke execute on function public.nota_de(uuid, uuid) from public, anon, authenticated;
+revoke execute on function public.gerar_fixa_mes(public.fixas, text) from public, anon, authenticated;
+revoke execute on function public.reservar_envio_convite(text) from public, anon, authenticated;
+do $$ begin
+  grant execute on function public.reservar_envio_convite(text) to service_role;
+  grant all on public.convite_envios to service_role;
+exception when undefined_object then raise notice 'papel service_role não existe (fora do Supabase)';
+end $$;
 
 -- ---------------------------------------------------------------------
 -- Encerramento automático a cada minuto (pg_cron)

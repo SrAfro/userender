@@ -29,7 +29,7 @@ const trimAnt = t => { let [y, q] = t.split('-T').map(Number); q--; if (!q) { q 
 const trimTxt = t => { const [y, q] = t.split('-T'); return `${q}º trimestre de ${y}` };
 const ms = v => v ? new Date(v).getTime() : null;
 function cdTxt(t) { if (t <= 0) return 'encerrando…'; const s = Math.floor(t / 1e3), d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60; return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + pad(m) + 'm ' + pad(ss) + 's' }
-function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('on'), 3200) }
+function toast(t, dur) { const el = $('#toast'); el.textContent = t; el.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('on'), dur || Math.max(3200, t.length * 60)) }
 const histItem = t => ({ em: Date.now(), t });
 
 /* ---------- acesso a dados ---------- */
@@ -56,7 +56,27 @@ function calcNota(cr) { let s = 0, w = 0; S.config.criterios.forEach(c => { s +=
 const peso = n => Math.exp(Number(S.config.vies) * (n - 5) / 5);
 const pcache = {};
 function probs(list, k) { const key = list.map(x => x.uid + ':' + Number(x.peso).toFixed(3)).join() + '|' + k; if (pcache[key]) return pcache[key]; const c = {}; list.forEach(x => c[x.uid] = 0); const N = 3000; for (let i = 0; i < N; i++)list.map(x => ({ u: x.uid, key: Math.pow(Math.random(), 1 / x.peso) })).sort((a, b) => b.key - a.key).slice(0, k).forEach(o => c[o.u]++); Object.keys(c).forEach(u => c[u] /= N); return pcache[key] = c }
-function valorP(p, uid) { const esc = ES(p.escalaId); if (!esc) return 0; const ov = U(uid || p.userId)?.valores?.[esc.id]; const v = ov || esc.valores; const fds = [0, 6].includes(pISO(p.data).getDay()); return p.horas * (p.periodo === 'D' ? Number(v.hD) : Number(v.hN)) * (fds ? 1 + (Number(v.fds) || 0) / 100 : 1) }
+// Valor do plantão: informado por cada usuário (user_prefs, só ele vê). Formato: { t: { turnoId: valor }, fds: % }
+function meuValor(escId) { return me?.valores?.[escId] || null }
+function temValor(escId, tid) { const v = meuValor(escId); return !!v && ((v.t && v.t[tid] != null && v.t[tid] !== '') || v.hD != null) }
+function valorP(p) {
+  const v = meuValor(p.escalaId); if (!v) return 0;
+  const base = v.t && v.t[p.turnoId] != null && v.t[p.turnoId] !== '' ? Number(v.t[p.turnoId]) : (v.hD != null ? p.horas * Number(p.periodo === 'D' ? v.hD : v.hN) : 0);
+  const fds = [0, 6].includes(pISO(p.data).getDay());
+  return (base || 0) * (fds ? 1 + (Number(v.fds) || 0) / 100 : 1)
+}
+function faltaValor(esc) { return esc.turnos.filter(t => TP(t) && !temValor(esc.id, t)) }
+const numBR = x => { let t = String(x ?? '').replace(/[^\d.,]/g, ''); t = t.includes(',') ? t.replace(/\./g, '').replace(',', '.') : (/^\d+\.\d{1,2}$/.test(t) ? t : t.replace(/\./g, '')); const n = Number(t); return isFinite(n) && n >= 0 ? n : 0 };
+function camposValor(esc) { const v = meuValor(esc.id) || {}; return `<div class="f2">${esc.turnos.filter(TP).map(tid => `<div><label for="vt_${esc.id}_${e(tid)}">Plantão ${e(TP(tid).nome)} (R$)</label><input id="vt_${esc.id}_${e(tid)}" inputmode="decimal" placeholder="ex.: 1.500" value="${e(v.t?.[tid] ?? '')}"></div>`).join('')}<div><label for="vf_${esc.id}">Adicional fim de semana (%)</label><input id="vf_${esc.id}" inputmode="decimal" value="${e(v.fds || 0)}"></div></div>` }
+function lerValor(esc) { const t = {}; esc.turnos.filter(TP).forEach(tid => { const x = val(`vt_${esc.id}_${tid}`).trim(); if (x !== '') t[tid] = numBR(x) }); return { t, fds: numBR(val('vf_' + esc.id)) } }
+async function salvarMeusValores(escs) { const v = { ...(me.valores || {}) }; escs.forEach(esc => { v[esc.id] = lerValor(esc) }); await q(sb.from('user_prefs').upsert({ user_id: me.id, valores: v })); me.valores = v; const u = U(me.id); if (u) u.valores = v }
+function pedirValor(escId) {
+  const esc = ES(escId); if (!esc || !faltaValor(esc).length || $('#modal').classList.contains('on')) return;
+  modal(`<h3>Quanto você recebe por plantão?</h3><p class="mut">${e(esc.nome)}. Informe uma vez: o valor fica gravado para os próximos meses e aparece só para você, na calculadora e no painel.</p><form id="mform">${camposValor(esc)}${btns('<button class="btn p">Salvar</button>').replace('>Cancelar<', '>Agora não<')}</form>`, async () => {
+    try { await salvarMeusValores([esc]); fechar(); toast('Valores salvos — só você vê') } catch (x) { toast(msgErro(x)) }
+  })
+}
+async function okRun(fn, msg) { let ok = false; await run(async () => { const r = await fn(); ok = true; return r }, msg); return ok }
 function datasFixa(f) { const dias = diasMes(f.mes); if (f.tipo === 'semanal') return dias.filter(d => f.dias.includes(pISO(d).getDay())); const out = []; let d = f.inicio; const step = Math.max(1, Number(f.intervalo) || 15); while (d < dias[0]) d = addD(d, step); while (d <= dias[dias.length - 1]) { out.push(d); d = addD(d, step) } return out }
 
 async function q(p) { const { data, error } = await p; if (error) throw error; return data }
@@ -82,7 +102,7 @@ async function run(fn, ok) {
 async function carregar() {
   const isG = me.papel !== 'plantonista', adm = me.papel === 'admin';
   const desde = addD(hoje(), -120), desdeO = addD(hoje(), -62);
-  const [cfg, prof, esc, eg, grp, of, cand, sorts, pl, tr, fx, av, nt, lg, pref, conv] = await Promise.all([
+  const [cfg, prof, esc, eg, grp, of, cand, sorts, pl, tr, fx, av, nt, lg, pref, conv, envs] = await Promise.all([
     q(sb.from('config').select('dados').eq('id', 1).single()),
     q(sb.from('profiles').select('*').order('nome')),
     q(sb.from('escalas').select('*').order('nome')),
@@ -99,13 +119,14 @@ async function carregar() {
     adm ? q(sb.from('logs').select('*').order('em', { ascending: false }).limit(300)) : [],
     q(sb.from('user_prefs').select('*').eq('user_id', me.id).maybeSingle()),
     adm ? q(sb.from('convites').select('*').order('em', { ascending: false })) : [],
+    isG ? sb.from('convite_envios').select('*').then(r => r.data || [], () => []) : [],
   ]);
   const sortMap = Object.fromEntries(sorts.map(s => [s.oferta_id, s]));
   const pls = pl.map(p => ({ id: p.id, escalaId: p.escala_id, userId: p.user_id, data: p.data, turnoId: p.turno_id, inicio: p.inicio.slice(0, 5), horas: p.horas, periodo: p.periodo, origem: p.origem, ofertaId: p.oferta_id, fixaId: p.fixa_id, status: p.status, prazo: ms(p.prazo), devolucao: p.devolucao, hist: p.hist || [] }));
   S = {
     config: cfg.dados,
     users: prof.map(u => ({ ...u, valores: u.id === me.id ? (pref?.valores || {}) : {} })),
-    escalas: esc.map(x => ({ id: x.id, nome: x.nome, setor: x.setor, turnos: x.turnos || [], valores: x.valores || { hD: 0, hN: 0, fds: 0 }, gestores: eg.filter(g => g.escala_id === x.id).map(g => g.user_id), grupo: grp.filter(g => g.escala_id === x.id).map(g => g.email) })),
+    escalas: esc.map(x => ({ id: x.id, nome: x.nome, setor: x.setor, turnos: x.turnos || [], valores: x.valores || { hD: 0, hN: 0, fds: 0 }, padrao: x.padrao_oferta || null, gestores: eg.filter(g => g.escala_id === x.id).map(g => g.user_id), grupo: grp.filter(g => g.escala_id === x.id).map(g => g.email) })),
     ofertas: of.map(o => {
       const cs = cand.filter(c => c.oferta_id === o.id).map(c => ({ uid: c.user_id, em: ms(c.em), resultado: c.resultado }));
       const s = sortMap[o.id];
@@ -114,11 +135,12 @@ async function carregar() {
     }),
     plantoes: pls,
     trocas: tr.map(t => ({ id: t.id, escalaId: t.escala_id, de: t.de, para: t.para, pA: t.pa, pB: t.pb, msg: t.msg, status: t.status, em: ms(t.em), hist: t.hist || [] })),
-    fixas: fx.map(f => ({ id: f.id, escalaId: f.escala_id, userId: f.user_id, tipo: f.tipo, dias: f.dias || [], intervalo: f.intervalo, inicio: f.inicio, mes: f.mes, turnoId: f.turno_id, status: f.status, motivo: f.motivo, criadaEm: ms(f.criada_em) })),
+    fixas: fx.map(f => ({ id: f.id, escalaId: f.escala_id, userId: f.user_id, tipo: f.tipo, dias: f.dias || [], intervalo: f.intervalo, inicio: f.inicio, mes: f.mes, continua: !!f.continua, geradoAte: f.gerado_ate, turnoId: f.turno_id, status: f.status, motivo: f.motivo, criadaEm: ms(f.criada_em) })),
     avaliacoes: av.map(a => ({ id: a.id, escalaId: a.escala_id, userId: a.user_id, periodo: a.periodo, criterios: a.criterios, nota: Number(a.nota), obs: a.obs, em: ms(a.em) })),
     notifs: nt.map(n => ({ id: n.id, uid: n.user_id, t: n.texto, em: ms(n.em), lida: n.lida })),
     log: lg.map(l => ({ em: ms(l.em), por: l.por, t: l.texto })),
     convites: conv,
+    envios: envs,
   };
   me = U(me.id) || me;
   if (!me.ativo) { await sb.auth.signOut(); me = null; S = null; toast('Seu acesso está desativado. Fale com o administrador.') }
@@ -129,6 +151,21 @@ async function recarregar() {
   try { await carregar() } catch (x) { console.error(x); toast(msgErro(x)) } finally { carregando = false }
   if (!$('#modal').classList.contains('on')) render(); else atualizarContagens();
 }
+
+/* ---------- convites por e-mail / WhatsApp ---------- */
+const linkConvite = em => location.origin + location.pathname + '#convite=' + encodeURIComponent(em);
+const envioDe = em => (S.envios || []).find(x => x.email === em);
+function conviteStatus(em) { const v = envioDe(em); return v?.enviado_em ? `Convite enviado em ${fdt(ms(v.enviado_em))}` : v?.erro ? `Último envio falhou: ${e(v.erro)}` : 'E-mail de convite ainda não enviado' }
+function conviteBtns(em, escId) { const v = envioDe(em); return `<button class="btn s" data-a="conviteEnviar" data-em="${e(em)}" data-esc="${e(escId || '')}">${v?.enviado_em ? 'Reenviar e-mail' : 'Enviar e-mail'}</button><button class="btn s" data-a="conviteWhats" data-em="${e(em)}" data-esc="${e(escId || '')}">Enviar pelo WhatsApp</button>` }
+async function enviarConvite(email, escala_id) {
+  try {
+    const { data, error } = await sb.functions.invoke('enviar-convite', { body: escala_id ? { email, escala_id } : { email } });
+    if (!error) return { ok: true, em: data?.enviado_em };
+    let m = ''; try { m = (await error.context.json()).message } catch (x) { }
+    return { ok: false, msg: m || (/Fetch|Relay/.test(error.name || '') ? 'o serviço de e-mail não respondeu (a função enviar-convite foi publicada?)' : error.message) };
+  } catch (x) { return { ok: false, msg: msgErro(x) } }
+}
+const falhaTxt = (em, msg) => `Convite de ${em} salvo, mas o e-mail não foi enviado: ${msg} Use "Reenviar e-mail" ou "Enviar pelo WhatsApp".`;
 
 /* ---------- modal ---------- */
 let mSubmit = null;
@@ -194,6 +231,7 @@ function pRow(p, acts = '', quem = false) {
   <div class="mut">${e(esc?.nome)}${quem ? ' · ' + e(nome(p.userId)) : ''}${p.status === 'a_confirmar' && p.prazo ? ` · confirmar até ${fdt(p.prazo)}${p.prazo < Date.now() ? ' <span class="chip bad">prazo vencido</span>' : ''}` : ''}</div>
   ${p.hist?.length ? `<details><summary>Histórico</summary><ul class="hist">${p.hist.map(h => `<li>${fdt(h.em)} — ${e(h.t)}</li>`).join('')}</ul></details>` : ''}</div>${acts}</div>`
 }
+function vigTxt(f) { return f.continua ? `todo mês a partir de ${mesTxt(f.mes)}, até ser cancelada` : `só ${mesTxt(f.mes)}` }
 function fixaTxt(f) { const t = TP(f.turnoId); return (f.tipo === 'semanal' ? 'toda ' + f.dias.map(d => DOW[d]).join(', ') : `a cada ${f.intervalo} dias desde ${fdata(f.inicio)}`) + ' · ' + (t ? turnoTxt(t) : f.turnoId) }
 function trocaTxt(t) { const a = S.plantoes.find(p => p.id === t.pA), b = t.pB && S.plantoes.find(p => p.id === t.pB); return `${e(nome(t.de))} passa ${a ? fdata(a.data) + ' ' + turnoTxt(a) : '—'}${t.pB ? ` ⇄ recebe ${b ? fdata(b.data) + ' ' + turnoTxt(b) : 'um plantão'} de ${e(nome(t.para))}` : ` para ${e(nome(t.para))} (repasse, sem contrapartida)`}` }
 const TRS = { pendente: ['Aguardando resposta', 'warn'], aguardando_gestor: ['Aguardando gestor', 'warn'], efetivada: ['Efetivada', 'ok'], recusada: ['Recusada', 'bad'], cancelada: ['Cancelada', ''], negada: ['Negada pelo gestor', 'bad'] };
@@ -211,12 +249,13 @@ V.painel = function () {
   const cand = S.ofertas.filter(o => o.status === 'aberta' && o.candidatos.some(c => c.uid === me.id));
   return `<div class="title"><h2>Olá, ${e((me.nome || '').split(' ').slice(0, 2).join(' '))}</h2><span class="mut">${mesTxt(m)}</span></div>
   ${me.registro ? '' : `<div class="card" style="border-color:var(--pink)"><b>Complete seu cadastro:</b> informe seu registro de classe (CRM, CRO, COREN…). Ele aparece na escala oficial. <button class="btn s pk" data-a="go" data-r="perfil">Completar agora</button></div>`}
+  ${escDoUser(me).some(x => faltaValor(x).length) ? `<div class="card"><b>Informe quanto você recebe por plantão</b> para ver sua produção do mês. Só você vê esses valores. <button class="btn s p" data-a="go" data-r="calc">Informar valores</button></div>` : ''}
   ${escDoUser(me).length ? '' : `<div class="card"><b>Você ainda não está em nenhum grupo de escala.</b> <span class="mut">Peça ao gestor para incluir o seu e-mail (${e(me.email)}).</span></div>`}
-  <div class="kpis"><div class="kpi"><b>${prox.length}</b><span>plantões futuros</span></div><div class="kpi"><b>${hrs}h</b><span>horas no mês</span></div><div class="kpi"><b>${brl(vl)}</b><span>ganho estimado no mês</span></div><div class="kpi pk"><b>${cand.length}</b><span>candidaturas em aberto</span></div></div>
+  <div class="kpis"><div class="kpi"><b>${prox.length}</b><span>plantões futuros</span></div><div class="kpi"><b>${hrs}h</b><span>horas no mês</span></div><div class="kpi"><b>${brl(vl)}</b><span>minha produção estimada no mês</span></div><div class="kpi pk"><b>${cand.length}</b><span>candidaturas em aberto</span></div></div>
   <div class="grid">
   <div class="card"><h3>Pendências</h3>
     ${!pend.length && !fx.length && !tr.length ? '<div class="empty">Nada pendente.</div>' : ''}
-    ${fx.map(f => `<div class="item"><div class="grow"><b>Escala fixa proposta</b><div class="mut">${e(ES(f.escalaId)?.nome)} · ${fixaTxt(f)} · ${datasFixa(f).length} plantões em ${mesTxt(f.mes)}</div></div><button class="btn s p" data-a="fixaAceitar" data-id="${f.id}">Aceitar</button><button class="btn s d" data-a="fixaRecusar" data-id="${f.id}">Recusar</button></div>`).join('')}
+    ${fx.map(f => `<div class="item"><div class="grow"><b>Escala fixa proposta</b><div class="mut">${e(ES(f.escalaId)?.nome)} · ${fixaTxt(f)} · ${vigTxt(f)} · ${datasFixa(f).length} plantões em ${mesTxt(f.mes)}</div></div><button class="btn s p" data-a="fixaAceitar" data-id="${f.id}">Aceitar</button><button class="btn s d" data-a="fixaRecusar" data-id="${f.id}">Recusar</button></div>`).join('')}
     ${pend.map(p => pRow(p, `<button class="btn s p" data-a="confirmar" data-id="${p.id}">Confirmar</button>`)).join('')}
     ${tr.map(t => `<div class="item"><div class="grow"><b>Troca proposta por ${e(nome(t.de))}</b><div class="mut">${trocaTxt(t)}</div></div><button class="btn s" data-a="go" data-r="trocas">Ver</button></div>`).join('')}
   </div>
@@ -253,7 +292,7 @@ V.meus = function () {
   const fx = S.fixas.filter(f => f.userId === me.id && f.status === 'pendente');
   const ant = S.plantoes.filter(p => p.userId === me.id && mesDe(p.data) === ui.mes && !ativos.includes(p.status));
   return `<div class="title"><h2>Meus plantões</h2>${mesNav()}</div>
-  ${fx.map(f => `<div class="card"><h3>Escala fixa aguardando seu aceite</h3><p class="mut">${e(ES(f.escalaId)?.nome)} · ${fixaTxt(f)} · ${mesTxt(f.mes)}: ${datasFixa(f).map(fdata).join(', ')}</p><div class="row"><button class="btn p" data-a="fixaAceitar" data-id="${f.id}">Aceitar escala fixa</button><button class="btn d" data-a="fixaRecusar" data-id="${f.id}">Recusar</button></div></div>`).join('')}
+  ${fx.map(f => `<div class="card"><h3>Escala fixa aguardando seu aceite</h3><p class="mut">${e(ES(f.escalaId)?.nome)} · ${fixaTxt(f)} · <b>${vigTxt(f)}</b></p><p class="mut">${mesTxt(f.mes)}: ${datasFixa(f).map(fdata).join(', ')}</p>${f.continua ? '<div class="note">Ao aceitar, os próximos meses são reservados automaticamente para você, já confirmados. O gestor pode cancelar a qualquer momento.</div>' : ''}<div class="row"><button class="btn p" data-a="fixaAceitar" data-id="${f.id}">Aceitar escala fixa</button><button class="btn d" data-a="fixaRecusar" data-id="${f.id}">Recusar</button></div></div>`).join('')}
   <div class="card">${ps.map(p => {
     const fut = ini(p) > Date.now(); let a = '';
     if (p.status === 'a_confirmar') a += `<button class="btn s p" data-a="confirmar" data-id="${p.id}">Confirmar</button>`;
@@ -285,9 +324,9 @@ V.calc = function () {
   <div class="card"><h3>Plantões do mês</h3><div class="scroll"><table><thead><tr><th>Data</th><th>Turno</th><th>Escala</th><th class="r">Horas</th><th class="r">Valor</th></tr></thead><tbody>
   ${ps.map(p => `<tr><td>${fdata(p.data)}</td><td>${p.periodo === 'D' ? 'Diurno' : 'Noturno'} ${p.inicio}</td><td>${e(ES(p.escalaId)?.nome)}</td><td class="r">${p.horas}h</td><td class="r">${brl(valorP(p))}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">Sem plantões.</td></tr>'}
   </tbody></table></div></div>
-  <div class="card"><h3>Valores por hora</h3><p class="mut">Os valores vêm da escala; ajuste se o seu contrato for diferente (vale só para você).</p>
-  ${escs.map(esc => { const v = me.valores?.[esc.id] || esc.valores; return `<div style="margin-top:10px"><b>${e(esc.nome)}</b><div class="f2"><div><label for="vd_${esc.id}">R$/h diurno</label><input id="vd_${esc.id}" inputmode="decimal" value="${e(v.hD)}"></div><div><label for="vn_${esc.id}">R$/h noturno</label><input id="vn_${esc.id}" inputmode="decimal" value="${e(v.hN)}"></div><div><label for="vf_${esc.id}">Adicional fim de semana (%)</label><input id="vf_${esc.id}" inputmode="decimal" value="${e(v.fds || 0)}"></div></div></div>` }).join('') || '<div class="empty">Sem escalas.</div>'}
-  <div class="row" style="margin-top:12px"><button class="btn p" data-a="salvarValores">Salvar meus valores</button><button class="btn" data-a="resetValores">Usar os da escala</button></div></div></div>`;
+  <div class="card"><h3>Quanto eu recebo por plantão</h3><p class="mut">Só você vê estes valores. Ficam gravados para os próximos meses.</p>
+  ${escs.map(esc => `<div style="margin-top:10px"><b>${e(esc.nome)}</b>${camposValor(esc)}</div>`).join('') || '<div class="empty">Sem escalas.</div>'}
+  ${escs.length ? '<div class="row" style="margin-top:12px"><button class="btn p" data-a="salvarValores">Salvar meus valores</button></div>' : ''}</div></div>`;
 };
 V.notifs = function () {
   const ns = S.notifs;
@@ -364,8 +403,9 @@ V.gofertas = function () {
   const rasc = os.filter(o => o.status === 'rascunho'), ab = os.filter(o => o.status === 'aberta');
   return `<div class="title"><h2>Ofertar plantões</h2><div class="row">${es}${mesNav()}</div></div>
   <div class="grid"><div class="card"><h3>1. Gerar ofertas do mês</h3><p class="mut">Cria rascunhos com a quantidade de vagas por turno. Vagas já ocupadas (escalas fixas, alocações) são descontadas.</p>
-   <div class="f2">${esc.turnos.map(tid => `<div><label for="gv_${e(tid)}">${e(TP(tid)?.nome || tid)} — vagas/dia</label><input id="gv_${e(tid)}" type="number" min="0" max="50" value="2"></div>`).join('')}</div>
-   <label>Dias da semana</label><div class="row">${DOW.map((d, i) => `<label style="margin:0;display:flex;gap:4px;align-items:center;font-weight:400;color:var(--ink)"><input type="checkbox" id="gd_${i}" checked> ${d}</label>`).join('')}</div>
+   <div class="f2">${esc.turnos.map(tid => `<div><label for="gv_${e(tid)}">${e(TP(tid)?.nome || tid)} — vagas/dia</label><input id="gv_${e(tid)}" type="number" min="0" max="50" value="${e(esc.padrao?.vagas?.[tid] ?? 2)}"></div>`).join('')}</div>
+   <label>Dias da semana</label><div class="row">${DOW.map((d, i) => `<label style="margin:0;display:flex;gap:4px;align-items:center;font-weight:400;color:var(--ink)"><input type="checkbox" id="gd_${i}" ${esc.padrao?.dias ? (esc.padrao.dias[i] ? 'checked' : '') : 'checked'}> ${d}</label>`).join('')}</div>
+   ${esc.padrao ? '<div class="mut" style="margin-top:6px">Preenchido com o padrão usado da última vez. Ajuste se este mês for diferente.</div>' : ''}
    <button class="btn p" style="margin-top:12px" data-a="gerar">Gerar rascunhos</button></div>
   <div class="card"><h3>2. Publicar para o grupo</h3><p class="mut">${rasc.length} turno(s) em rascunho · ${rasc.reduce((a, o) => a + o.vagas, 0)} vaga(s). Ao publicar, os ${membros(esc).length} plantonistas com conta são avisados e a contagem regressiva começa.</p>
    <label for="gprazo">Prazo de candidatura (dias)</label><input id="gprazo" type="number" min="0.01" step="0.5" value="${S.config.diasOferta}">
@@ -390,13 +430,14 @@ V.fixas = function () {
   return `<div class="title"><h2>Escalas fixas</h2>${es}</div>
   <div class="grid"><div class="card"><h3>Nova escala fixa</h3>
    <label for="fxU">Plantonista</label>${sel('fxU', membros(esc).map(u => [u.id, u.nome]), '')}
-   <div class="f2"><div><label for="fxM">Mês</label><input id="fxM" type="month" value="${mprox}"></div><div><label for="fxT">Turno</label>${sel('fxT', esc.turnos.map(t => [t, TP(t)?.nome || t]), esc.turnos[0])}</div></div>
+   <div class="f2"><div><label for="fxM">Mês de início</label><input id="fxM" type="month" value="${mprox}"></div><div><label for="fxT">Turno</label>${sel('fxT', esc.turnos.map(t => [t, TP(t)?.nome || t]), esc.turnos[0])}</div></div>
+   <label for="fxV">Vigência</label>${sel('fxV', [['continua', 'Contínua — repete todo mês até ser cancelada'], ['mes', 'Só este mês']], 'continua')}
    <label for="fxTipo">Padrão</label>${sel('fxTipo', [['semanal', 'Dias fixos da semana'], ['intervalo', 'A cada N dias (ex.: de 15 em 15)']], 'semanal', 'data-c="fxTipo"')}
    <div id="fxSem"><label>Dias da semana</label><div class="row">${DOW.map((d, i) => `<label style="margin:0;display:flex;gap:4px;align-items:center;font-weight:400;color:var(--ink)"><input type="checkbox" id="fxd_${i}"> ${d}</label>`).join('')}</div></div>
    <div id="fxInt" hidden class="f2"><div><label for="fxN">A cada (dias)</label><input id="fxN" type="number" min="1" value="15"></div><div><label for="fxI">Primeiro plantão</label><input id="fxI" type="date" value="${mprox}-01"></div></div>
    <button class="btn p" style="margin-top:12px" data-a="fixaCriar">Enviar para aceite do plantonista</button>
-   <div class="note">O plantonista recebe um aviso e precisa aceitar. Os dois lados são notificados da decisão.</div></div>
-  <div class="card"><h3>Padrões cadastrados</h3>${fx.map(f => `<div class="item"><div class="grow"><b>${e(nome(f.userId))}</b> <span class="chip ${f.status === 'aceita' ? 'ok' : f.status === 'pendente' ? 'warn' : 'bad'}">${{ aceita: 'Aceita', pendente: 'Aguardando aceite', recusada: 'Recusada', cancelada: 'Cancelada' }[f.status]}</span><div class="mut">${mesTxt(f.mes)} · ${fixaTxt(f)} · ${datasFixa(f).length} plantões</div>${f.motivo ? `<div class="note">Motivo: ${e(f.motivo)}</div>` : ''}</div>${['pendente', 'aceita'].includes(f.status) ? `<button class="btn s d" data-a="fixaCancelar" data-id="${f.id}">Cancelar</button>` : ''}</div>`).join('') || '<div class="empty">Nenhum padrão.</div>'}</div></div>`;
+   <div class="note">O plantonista recebe um aviso e precisa aceitar uma única vez. Na contínua, os meses seguintes são reservados sozinhos (2 meses à frente) e já saem descontados das vagas ofertadas.</div></div>
+  <div class="card"><h3>Padrões cadastrados</h3>${fx.map(f => `<div class="item"><div class="grow"><b>${e(nome(f.userId))}</b> <span class="chip ${f.status === 'aceita' ? 'ok' : f.status === 'pendente' ? 'warn' : 'bad'}">${{ aceita: 'Aceita', pendente: 'Aguardando aceite', recusada: 'Recusada', cancelada: 'Cancelada' }[f.status]}</span><div class="mut">${fixaTxt(f)} · ${vigTxt(f)}${f.continua && f.status === 'aceita' ? ` · reservado até ${mesTxt(f.geradoAte || f.mes)}` : ` · ${datasFixa(f).length} plantões`}</div>${f.motivo ? `<div class="note">Motivo: ${e(f.motivo)}</div>` : ''}</div>${['pendente', 'aceita'].includes(f.status) ? `<button class="btn s d" data-a="fixaCancelar" data-id="${f.id}">Cancelar${f.continua ? ' (libera os futuros)' : ''}</button>` : ''}</div>`).join('') || '<div class="empty">Nenhum padrão.</div>'}</div></div>`;
 };
 V.solic = function () {
   const escs = minhasEscGest(), inE = x => escs.some(s => s.id === x.escalaId);
@@ -426,10 +467,9 @@ V.escalas = function () {
   <div class="note">Para convidar um plantonista basta adicionar o e-mail no grupo e enviar o link do aplicativo: ele entra em <b>Primeiro acesso</b> e cria a própria senha.</div>
   <div class="grid">${escs.map(esc => `<div class="card"><h3>${e(esc.nome)}</h3><div class="mut">${e(esc.setor)}</div>
    <div style="margin:8px 0">${esc.turnos.map(t => `<span class="chip">${e(TP(t)?.nome || t)}</span>`).join(' ')}</div>
-   <div class="mut">R$ ${e(esc.valores.hD)}/h diurno · R$ ${e(esc.valores.hN)}/h noturno · +${e(esc.valores.fds || 0)}% fim de semana</div>
    <div class="mut">Gestores: ${esc.gestores.map(nome).map(e).join(', ') || '—'}</div>
    <label>Grupo (${esc.grupo.length} e-mails)</label>
-   ${esc.grupo.map(em => { const u = UE(em); return `<div class="item" style="padding:6px 0"><div class="grow">${u ? e(u.nome) + (regTxt(u) ? ` <span class="chip">${e(regTxt(u))}</span>` : '') : '<span class="chip warn">convite pendente</span>'} <span class="mut">${e(em)}</span></div><button class="btn s d" data-a="grupoRem" data-id="${esc.id}" data-em="${e(em)}">Remover</button></div>` }).join('')}
+   ${esc.grupo.map(em => { const u = UE(em); return `<div class="item" style="padding:6px 0"><div class="grow">${u ? e(u.nome) + (regTxt(u) ? ` <span class="chip">${e(regTxt(u))}</span>` : '') : '<span class="chip warn">convite pendente</span>'} <span class="mut">${e(em)}</span>${u ? '' : `<div class="mut" style="font-size:12px">${conviteStatus(em)}</div>`}</div>${u ? '' : conviteBtns(em, esc.id)}<button class="btn s d" data-a="grupoRem" data-id="${esc.id}" data-em="${e(em)}">Remover</button></div>` }).join('')}
    <div class="row" style="margin-top:8px"><input id="gadd_${esc.id}" type="email" placeholder="email@exemplo.com" style="flex:1 1 180px"><button class="btn s p" data-a="grupoAdd" data-id="${esc.id}">Adicionar</button></div>
    <div class="mut" style="margin-top:4px">Vários de uma vez: separe por vírgula ou espaço.</div>
    <button class="btn s" style="margin-top:10px" data-a="escEditar" data-id="${esc.id}">Editar escala</button></div>`).join('') || '<div class="card empty">Nenhuma escala.</div>'}</div>`;
@@ -438,7 +478,12 @@ V.escalas = function () {
 /* ---- admin ---- */
 V.usuarios = function () {
   return `<div class="title"><h2>Usuários</h2><button class="btn p" data-a="convidar">Convidar gestor ou usuário</button></div>
-  ${S.convites.length ? `<div class="card"><h3>Convites pendentes</h3>${S.convites.map(c => `<div class="item"><div class="grow"><b>${e(c.email)}</b> <span class="chip">${PAP[c.papel]}</span><div class="mut">Ainda não fez o primeiro acesso</div></div><button class="btn s d" data-a="convRem" data-em="${e(c.email)}">Cancelar</button></div>`).join('')}</div>` : ''}
+  ${(() => {
+    const doGrupo = em => S.escalas.filter(x => x.grupo.includes(em));
+    const pend = [...S.convites.map(c => ({ email: c.email, papel: c.papel, conv: true })),
+      ...[...new Set(S.escalas.flatMap(x => x.grupo))].filter(em => !S.convites.some(c => c.email === em)).map(em => ({ email: em, papel: 'plantonista' }))].filter(x => !UE(x.email));
+    return pend.length ? `<div class="card"><h3>Convites pendentes (${pend.length})</h3>${pend.map(c => { const gs = doGrupo(c.email); return `<div class="item"><div class="grow"><b>${e(c.email)}</b> <span class="chip">${PAP[c.papel]}</span>${gs.map(x => ` <span class="chip n">${e(x.nome)}</span>`).join('')}<div class="mut">Ainda não fez o primeiro acesso · ${conviteStatus(c.email)}</div></div>${conviteBtns(c.email, gs[0]?.id)}${c.conv ? `<button class="btn s d" data-a="convRem" data-em="${e(c.email)}">Cancelar</button>` : ''}</div>` }).join('')}</div>` : ''
+  })()}
   <div class="card"><div class="scroll"><table><thead><tr><th>Nome completo</th><th>Registro</th><th>E-mail</th><th>Perfil</th><th>Situação</th><th></th></tr></thead><tbody>
   ${S.users.map(u => `<tr><td><b>${e(u.nome)}</b></td><td>${e(regTxt(u)) || (u.papel === 'plantonista' ? '<span class="chip warn">pendente</span>' : '—')}</td><td>${e(u.email)}</td><td>${u.id === me.id ? PAP[u.papel] : sel('pap_' + u.id, Object.entries(PAP), u.papel, `data-c="papel" data-id="${u.id}"`)}</td><td>${u.ativo ? '<span class="chip ok">ativo</span>' : '<span class="chip bad">inativo</span>'}</td>
   <td class="r"><button class="btn s" data-a="userEditar" data-id="${u.id}">Editar</button><button class="btn s" data-a="userSenha" data-id="${u.id}">Redefinir senha</button>${u.id !== me.id ? `<button class="btn s ${u.ativo ? 'd' : ''}" data-a="userAtivo" data-id="${u.id}">${u.ativo ? 'Desativar' : 'Ativar'}</button>` : ''}</td></tr>`).join('')}
@@ -510,8 +555,12 @@ const A = {
   go: d => { route = d.r; if (d.r === 'gofertas' || d.r === 'mapa' || d.r === 'meus' || d.r === 'calc') ui.mes = null; render(); window.scrollTo(0, 0) },
   sair: async () => { await sb.auth.signOut(); me = null; S = null; render() },
   fechar: () => fechar(),
-  mes: d => { ui.mes = addM(ui.mes, Number(d.d)); render() },
+  mes: d => {
+    ui.mes = addM(ui.mes, Number(d.d)); render();
+    if (isGest() && ['mapa', 'gofertas', 'painel'].includes(route)) sb.rpc('estender_fixas', { ate_mes: ui.mes }).then(r => { if (r.data > 0) recarregar() }, () => { });
+  },
   primeiroAcesso: () => modal(`<h3>Primeiro acesso</h3><p class="mut">${appVazio ? 'Este primeiro cadastro será o <b>administrador</b> do aplicativo.' : 'Use o e-mail que o gestor cadastrou no grupo da escala.'}</p><form id="mform"><label for="paN">Nome completo</label><input id="paN" required autocomplete="name"><label for="paE">E-mail</label><input id="paE" type="email" required autocomplete="email">${regCampos(null, false)}${appVazio ? '' : '<div class="mut">Plantonistas: informe o registro (CRM, CRO, COREN…). Gestores podem deixar em branco.</div>'}<label for="paS">Crie uma senha (mín. 6)</label><input id="paS" type="password" minlength="6" required autocomplete="new-password"><label for="paC">Repita a senha</label><input id="paC" type="password" required autocomplete="new-password">${btns('<button class="btn p">Criar conta</button>')}</form>`, async () => {
+    convitePend = null;
     const em = val('paE').trim().toLowerCase(); if (val('paS') !== val('paC')) return toast('As senhas não conferem');
     try {
       if (!(await rpc('email_convidado', { endereco: em }))) return toast('Este e-mail não foi convidado. Peça ao gestor para incluí-lo no grupo da escala.');
@@ -526,10 +575,10 @@ const A = {
     const { error } = await sb.auth.resetPasswordForEmail(val('esE').trim().toLowerCase(), { redirectTo: location.origin + location.pathname });
     if (error) return toast(msgErro(error)); fechar(); toast('Se o e-mail tiver conta, o link chegará em instantes (veja o spam).')
   }),
-  candidatar: d => run(async () => { const r = await rpc('candidatar', { o: d.id }); toast(r === 'sorteio' ? 'Candidatura registrada — este plantão vai para sorteio' : 'Candidatura registrada') }),
+  candidatar: async d => { const o = O(d.id); if (await okRun(async () => { const r = await rpc('candidatar', { o: d.id }); toast(r === 'sorteio' ? 'Candidatura registrada — este plantão vai para sorteio' : 'Candidatura registrada') })) pedirValor(o.escalaId) },
   retirar: d => run(() => rpc('retirar', { o: d.id }), 'Candidatura retirada'),
   verSorteio: d => { const o = O(d.id); if (o?.resultado?.lista) modal(sorteioHTML(o)) },
-  confirmar: d => run(() => rpc('confirmar_plantao', { p: d.id }), 'Plantão confirmado'),
+  confirmar: async d => { const p = P(d.id); if (await okRun(() => rpc('confirmar_plantao', { p: d.id }), 'Plantão confirmado')) pedirValor(p.escalaId) },
   devolver: d => { const p = P(d.id); modal(`<h3>Devolver plantão</h3><p class="mut">${fdata(p.data)} · ${turnoTxt(p)} · ${e(ES(p.escalaId).nome)}. O gestor vai aceitar ou recusar.</p><form id="mform"><label for="dj">Justificativa</label><textarea id="dj" rows="4" required minlength="10"></textarea>${btns('<button class="btn pk">Enviar ao gestor</button>')}</form>`, () => { const j = val('dj').trim(); fechar(); run(() => rpc('devolver_plantao', { p: p.id, just: j }), 'Solicitação enviada ao gestor') }) },
   trocaNova: d => {
     const p = P(d.id); trocaAtual = p; const esc = ES(p.escalaId); const cols = membros(esc).filter(u => u.id !== me.id);
@@ -544,28 +593,29 @@ const A = {
       const msg = val('tm').trim(); fechar(); run(() => rpc('propor_troca', { pa: p.id, para, pb, msg }), 'Proposta enviada')
     })
   },
-  trocaAceitar: d => run(async () => { const r = await rpc('responder_troca', { t: d.id, aceitar: true }); toast(r === 'aguardando_gestor' ? 'Aceita — aguardando aprovação do gestor' : 'Troca efetivada') }),
+  trocaAceitar: async d => { const t = S.trocas.find(x => x.id === d.id); if (await okRun(async () => { const r = await rpc('responder_troca', { t: d.id, aceitar: true }); toast(r === 'aguardando_gestor' ? 'Aceita — aguardando aprovação do gestor' : 'Troca efetivada') })) pedirValor(t.escalaId) },
   trocaRecusar: d => run(() => rpc('responder_troca', { t: d.id, aceitar: false }), 'Troca recusada'),
   trocaCancelar: d => run(() => rpc('cancelar_troca', { t: d.id }), 'Proposta cancelada'),
   trocaAprovar: d => run(() => rpc('decidir_troca', { t: d.id, aprovar: true }), 'Troca aprovada'),
   trocaNegar: d => run(() => rpc('decidir_troca', { t: d.id, aprovar: false }), 'Troca negada'),
-  fixaAceitar: d => run(() => rpc('responder_fixa', { f: d.id, aceitar: true }), 'Escala fixa aceita'),
+  fixaAceitar: async d => { const f = S.fixas.find(x => x.id === d.id); if (await okRun(() => rpc('responder_fixa', { f: d.id, aceitar: true }), 'Escala fixa aceita')) pedirValor(f.escalaId) },
   fixaRecusar: d => modal(`<h3>Recusar escala fixa</h3><form id="mform"><label for="fm">Motivo</label><textarea id="fm" rows="3" required></textarea>${btns('<button class="btn d">Recusar</button>')}</form>`, () => { const m = val('fm').trim(); fechar(); run(() => rpc('responder_fixa', { f: d.id, aceitar: false, mot: m }), 'Escala fixa recusada') }),
   lerTudo: () => run(() => q(sb.from('notifs').update({ lida: true }).eq('user_id', me.id).eq('lida', false))),
-  salvarValores: () => run(async () => { const v = {}; const num = id => Number(String(val(id)).replace(',', '.')) || 0; escDoUser(me).forEach(esc => { v[esc.id] = { hD: num('vd_' + esc.id), hN: num('vn_' + esc.id), fds: num('vf_' + esc.id) } }); await q(sb.from('user_prefs').upsert({ user_id: me.id, valores: v })) }, 'Valores salvos'),
-  resetValores: () => run(() => q(sb.from('user_prefs').upsert({ user_id: me.id, valores: {} })), 'Usando os valores da escala'),
+  salvarValores: () => run(() => salvarMeusValores(escDoUser(me)), 'Valores salvos — só você vê'),
   // gestor
-  gerar: () => {
+  gerar: async () => {
     const esc = ES(ui.esc); const dws = DOW.map((_, i) => document.getElementById('gd_' + i).checked); const rows = [];
+    const vagas = {}; esc.turnos.forEach(tid => { if (TP(tid)) vagas[tid] = Number(val('gv_' + tid)) || 0 });
+    try { await q(sb.from('escalas').update({ padrao_oferta: { vagas, dias: dws } }).eq('id', esc.id)); await rpc('estender_fixas', { ate_mes: ui.mes }); await carregar() } catch (x) { console.error(x) }
     diasMes(ui.mes).forEach(d => {
       if (!dws[pISO(d).getDay()]) return; esc.turnos.forEach(tid => {
-        if (!TP(tid)) return; const qv = Number(val('gv_' + tid)) || 0;
+        if (!TP(tid)) return; const qv = vagas[tid] || 0;
         if (S.ofertas.some(o => o.escalaId === esc.id && o.data === d && o.turnoId === tid && o.status !== 'encerrada')) return;
         const ocup = S.plantoes.filter(p => p.escalaId === esc.id && p.data === d && p.turnoId === tid && ativos.includes(p.status)).length; const v = Math.max(0, qv - ocup); if (!v) return;
         rows.push({ ...turnoRow(esc, d, tid), vagas: v, status: 'rascunho' })
       })
     });
-    if (!rows.length) return toast('Nada novo a gerar (turnos já ofertados ou cobertos)');
+    if (!rows.length) { render(); return toast('Nada novo a gerar (turnos já ofertados ou cobertos)') }
     run(() => q(sb.from('ofertas').insert(rows)), `${rows.length} rascunho(s) criados`)
   },
   publicar: () => {
@@ -600,14 +650,14 @@ const A = {
   pdf: () => gerarPDF(),
   fixaCriar: () => {
     const esc = ES(ui.esc); const tipo = val('fxTipo');
-    const f = { escala_id: esc.id, user_id: val('fxU'), tipo, dias: DOW.map((_, i) => i).filter(i => document.getElementById('fxd_' + i)?.checked), intervalo: Number(val('fxN')) || 15, inicio: val('fxI') || null, mes: val('fxM'), turno_id: val('fxT'), status: 'pendente', por: me.id };
+    const f = { escala_id: esc.id, user_id: val('fxU'), tipo, dias: DOW.map((_, i) => i).filter(i => document.getElementById('fxd_' + i)?.checked), intervalo: Number(val('fxN')) || 15, inicio: val('fxI') || null, mes: val('fxM'), turno_id: val('fxT'), status: 'pendente', por: me.id, continua: val('fxV') === 'continua' };
     if (!f.user_id) return toast('Escolha o plantonista'); if (!f.mes) return toast('Escolha o mês'); if (tipo === 'semanal' && !f.dias.length) return toast('Marque ao menos um dia'); if (tipo === 'intervalo' && !f.inicio) return toast('Informe o primeiro plantão');
     const t = TP(f.turno_id); const ds = datasFixa({ tipo, dias: f.dias, intervalo: f.intervalo, inicio: f.inicio, mes: f.mes }); const ok = ds.filter(d => !conflito(f.user_id, { data: d, inicio: t.inicio, horas: t.horas }));
     if (!ok.length) return toast('Nenhuma data disponível (conflitos)');
     run(async () => {
       const [nf] = await q(sb.from('fixas').insert(f).select());
       await q(sb.from('plantoes').insert(ok.map(d => ({ ...turnoRow(esc, d, f.turno_id), user_id: f.user_id, origem: 'fixa', fixa_id: nf.id, status: 'pendente_aceite', hist: [histItem('Gerado pela escala fixa')] }))));
-      await notificar([f.user_id], `${me.nome} incluiu você numa escala fixa em ${mesTxt(f.mes)} (${ok.length} plantões). Aceite ou recuse em "Meus plantões".`); registrar(`Fixa criada: ${nome(f.user_id)} ${f.mes}`)
+      await notificar([f.user_id], `${me.nome} incluiu você numa escala fixa ${f.continua ? `contínua, a partir de ${mesTxt(f.mes)}` : `em ${mesTxt(f.mes)}`} (${ok.length} plantões no primeiro mês). Aceite ou recuse em "Meus plantões".`); registrar(`Fixa criada: ${nome(f.user_id)} ${f.mes}${f.continua ? ' (contínua)' : ''}`)
     }, `Enviada para aceite (${ok.length} plantões${ds.length > ok.length ? `, ${ds.length - ok.length} data(s) ignoradas por conflito` : ''})`)
   },
   fixaCancelar: d => {
@@ -615,7 +665,7 @@ const A = {
       await q(sb.from('fixas').update({ status: 'cancelada' }).eq('id', f.id));
       const ids = S.plantoes.filter(p => p.fixaId === f.id && ativos.includes(p.status) && ini(p) > Date.now()).map(p => p.id);
       for (const id of ids) { const p = P(id); await q(sb.from('plantoes').update({ status: 'recusado', hist: [...p.hist, histItem('Escala fixa cancelada pelo gestor')] }).eq('id', id)) }
-      await notificar([f.userId], `O gestor cancelou sua escala fixa (${mesTxt(f.mes)}).`); registrar(`Fixa cancelada: ${nome(f.userId)}`)
+      await notificar([f.userId], `O gestor cancelou sua escala fixa (${vigTxt(f)}). Os plantões futuros dela foram liberados.`); registrar(`Fixa cancelada: ${nome(f.userId)}`)
     }, 'Escala fixa cancelada')
   },
   devAceitar: d => run(() => rpc('decidir_devolucao', { p: d.id, aceitar: true, reofertar: true }), 'Devolução aceita — vaga reofertada'),
@@ -633,14 +683,29 @@ const A = {
   grupoAdd: d => {
     const esc = ES(d.id); const ems = [...new Set(val('gadd_' + d.id).split(/[\s,;]+/).map(x => x.trim().toLowerCase()).filter(x => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x)))].filter(x => !esc.grupo.includes(x));
     if (!ems.length) return toast('Informe e-mail(s) válido(s) que ainda não estão no grupo');
-    run(async () => { await q(sb.from('escala_grupo').insert(ems.map(email => ({ escala_id: esc.id, email })))); await notificar(ems.map(UE).filter(Boolean).map(u => u.id), `Você foi incluído no grupo da escala ${esc.nome}.`); registrar(`Grupo ${esc.nome}: +${ems.join(', ')}`) }, `${ems.length} e-mail(s) adicionado(s). Envie o link do app para quem ainda não tem conta.`)
+    run(async () => {
+      await q(sb.from('escala_grupo').insert(ems.map(email => ({ escala_id: esc.id, email })))); await notificar(ems.map(UE).filter(Boolean).map(u => u.id), `Você foi incluído no grupo da escala ${esc.nome}.`); registrar(`Grupo ${esc.nome}: +${ems.join(', ')}`);
+      const novos = ems.filter(x => !UE(x)); const falhas = [];
+      if (novos.length) toast(`Enviando ${novos.length} convite(s) por e-mail…`);
+      for (const em of novos) { const r = await enviarConvite(em, esc.id); if (!r.ok) falhas.push([em, r.msg]) }
+      toast(`${ems.length} e-mail(s) adicionado(s).` + (novos.length ? ` Convite enviado para ${novos.length - falhas.length} de ${novos.length}.` : '') + (falhas.length ? ` Falhou: ${falhas.map(f => f[0]).join(', ')} (${falhas[0][1]}) — os convites continuam válidos; use "Reenviar e-mail" ou "Enviar pelo WhatsApp".` : ''), falhas.length ? 12000 : 0)
+    })
   },
   grupoRem: d => { const esc = ES(d.id); run(async () => { await q(sb.from('escala_grupo').delete().eq('escala_id', esc.id).eq('email', d.em)); const u = UE(d.em); if (u) await notificar([u.id], `Você foi removido do grupo da escala ${esc.nome}. Plantões já confirmados continuam válidos.`); registrar(`Grupo ${esc.nome}: −${d.em}`) }, 'Removido do grupo') },
   escNova: () => escForm(null), escEditar: d => escForm(ES(d.id)),
-  convidar: () => modal(`<h3>Convidar</h3><p class="mut">Cadastre o e-mail e o perfil. Depois envie o link do app: a pessoa entra em <b>Primeiro acesso</b> e cria a própria senha. (Plantonistas também podem ser convidados só adicionando o e-mail no grupo da escala.)</p><form id="mform"><label for="cvE">E-mail</label><input id="cvE" type="email" required><label for="cvP">Perfil</label>${sel('cvP', [['gestor', 'Gestor de escala'], ['plantonista', 'Plantonista'], ['admin', 'Administrador master']], 'gestor')}${btns('<button class="btn p">Convidar</button>')}</form>`, () => {
+  convidar: () => modal(`<h3>Convidar</h3><p class="mut">A pessoa recebe um e-mail com o botão "Criar minha conta" e cria a própria senha em <b>Primeiro acesso</b>. Você também pode mandar o convite pelo WhatsApp. (Plantonistas também podem ser convidados só adicionando o e-mail no grupo da escala.)</p><form id="mform"><label for="cvE">E-mail</label><input id="cvE" type="email" required><label for="cvP">Perfil</label>${sel('cvP', [['gestor', 'Gestor de escala'], ['plantonista', 'Plantonista'], ['admin', 'Administrador master']], 'gestor')}${btns('<button class="btn p">Convidar</button>')}</form>`, () => {
     const em = val('cvE').trim().toLowerCase(), pap = val('cvP'); if (UE(em)) return toast('Este e-mail já tem conta — mude o perfil na tabela'); fechar();
-    run(async () => { await q(sb.from('convites').upsert({ email: em, papel: pap, criado_por: me.id })); registrar(`Convite: ${em} (${pap})`) }, 'Convite registrado — envie o link do app para a pessoa')
+    run(async () => {
+      await q(sb.from('convites').upsert({ email: em, papel: pap, criado_por: me.id })); registrar(`Convite: ${em} (${pap})`);
+      toast('Convite registrado. Enviando e-mail…'); const r = await enviarConvite(em);
+      toast(r.ok ? `Convite enviado por e-mail para ${em}` : falhaTxt(em, r.msg), r.ok ? 0 : 12000)
+    })
   }),
+  conviteEnviar: d => run(async () => { toast('Enviando…'); const r = await enviarConvite(d.em, d.esc); toast(r.ok ? `Convite enviado por e-mail para ${d.em}` : `E-mail não enviado: ${r.msg} O convite continua válido — tente de novo ou use o WhatsApp.`, r.ok ? 0 : 12000) }),
+  conviteWhats: d => {
+    const esc = ES(d.esc); const txt = `Olá! ${me.nome || 'O gestor'} convidou você para o app ${S.config.appNome}${esc ? ` (escala ${esc.nome})` : ''}. Para criar sua conta, abra o link e toque em "Criar conta", usando este e-mail: ${d.em}\n${linkConvite(d.em)}`;
+    window.open('https://wa.me/?text=' + encodeURIComponent(txt), '_blank', 'noopener'); registrar(`Convite por WhatsApp: ${d.em}`)
+  },
   convRem: d => run(() => q(sb.from('convites').delete().eq('email', d.em)), 'Convite cancelado'),
   userEditar: d => { const u = U(d.id); modal(`<h3>Editar ${e(u.nome)}</h3><form id="mform"><label for="ueN">Nome completo</label><input id="ueN" value="${e(u.nome)}" required><label>E-mail</label><input value="${e(u.email)}" disabled>${regCampos(u, u.papel === 'plantonista')}${btns('<button class="btn p">Salvar</button>')}</form>`, () => { const rg = regLer(u.papel === 'plantonista'); if (!rg) return; const nm = val('ueN').trim() || u.nome; fechar(); run(async () => { await q(sb.from('profiles').update({ nome: nm, ...rg }).eq('id', u.id)); registrar(`Cadastro editado: ${u.email}`) }, 'Cadastro salvo') }) },
   userSenha: d => { const u = U(d.id); run(async () => { const { error } = await sb.auth.resetPasswordForEmail(u.email, { redirectTo: location.origin + location.pathname }); if (error) throw error; registrar(`Redefinição de senha enviada: ${u.email}`) }, `Link de redefinição enviado para ${u.email}`) },
@@ -660,15 +725,14 @@ function tbOpts(uid, p) {
   return l.length ? sel('tb', l.map(x => [x.id, `${fdata(x.data)} · ${turnoTxt(x)}`]), l[0].id) : '<div class="mut">Este colega não tem plantões futuros nesta escala — use repasse.</div>'
 }
 function escForm(esc) {
-  const g = S.users.filter(u => u.papel !== 'plantonista' && u.ativo); const v = esc?.valores || { hD: 150, hN: 170, fds: 0 };
+  const g = S.users.filter(u => u.papel !== 'plantonista' && u.ativo);
   modal(`<h3>${esc ? 'Editar escala' : 'Nova escala'}</h3><form id="mform"><label for="efN">Nome da escala</label><input id="efN" value="${e(esc?.nome || '')}" placeholder="Ex.: Cirurgia Geral" required><label for="efS">Setor / descrição</label><input id="efS" value="${e(esc?.setor || '')}" placeholder="Ex.: Centro cirúrgico">
   <label>Turnos usados</label><div class="row">${S.config.turnos.map(t => `<label style="margin:0;display:flex;gap:4px;align-items:center;font-weight:400;color:var(--ink)"><input type="checkbox" id="eft_${e(t.id)}" ${esc?.turnos.includes(t.id) ? 'checked' : ''}> ${e(t.nome)}</label>`).join('')}</div>
-  <div class="f2"><div><label for="efD">R$/h diurno</label><input id="efD" inputmode="decimal" value="${e(v.hD)}"></div><div><label for="efNn">R$/h noturno</label><input id="efNn" inputmode="decimal" value="${e(v.hN)}"></div><div><label for="efF">Adicional fds (%)</label><input id="efF" inputmode="decimal" value="${e(v.fds || 0)}"></div></div>
+  <div class="mut" style="margin-top:6px">O valor de cada plantão é informado por cada plantonista e só ele vê.</div>
   ${me.papel === 'admin' ? `<label>Gestores desta escala</label><div class="row">${g.map(u => `<label style="margin:0;display:flex;gap:4px;align-items:center;font-weight:400;color:var(--ink)"><input type="checkbox" id="efg_${u.id}" ${(esc?.gestores || []).includes(u.id) ? 'checked' : ''}> ${e(u.nome)}</label>`).join('')}</div><div class="mut">Só aparecem usuários com perfil gestor ou administrador. Convide gestores em "Usuários".</div>` : ''}
   ${btns('<button class="btn p">Salvar</button>')}</form>`, () => {
     const turnos = S.config.turnos.filter(t => document.getElementById('eft_' + t.id).checked).map(t => t.id); if (!turnos.length) return toast('Marque ao menos um turno');
-    const num = x => Number(String(val(x)).replace(',', '.')) || 0;
-    const row = { nome: val('efN').trim(), setor: val('efS').trim(), turnos, valores: { hD: num('efD'), hN: num('efNn'), fds: num('efF') } };
+    const row = { nome: val('efN').trim(), setor: val('efS').trim(), turnos };
     const gest = me.papel === 'admin' ? g.filter(u => document.getElementById('efg_' + u.id).checked).map(u => u.id) : null; fechar();
     run(async () => {
       let id = esc?.id;
@@ -735,7 +799,12 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 
 /* ---------- início ---------- */
 async function entrar(session) {
-  if (!session) { me = null; S = null; try { appVazio = await rpc('app_vazio') } catch (x) { appVazio = false } render(); return }
+  if (!session) {
+    me = null; S = null; try { appVazio = await rpc('app_vazio') } catch (x) { appVazio = false } render();
+    if (convitePend) { A.primeiroAcesso(); $('#paE').value = convitePend; $('#paN').focus() }
+    return
+  }
+  convitePend = null;
   try {
     const prof = await q(sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle());
     if (!prof) { await sb.auth.signOut(); toast('Cadastro não encontrado. Use "Primeiro acesso" com o e-mail convidado.'); return }
@@ -743,6 +812,15 @@ async function entrar(session) {
     me = prof; await sb.rpc('processar_vencidas'); await carregar(); render();
   } catch (x) { console.error(x); toast(msgErro(x)) }
 }
+// link do e-mail de convite: ...#convite=EMAIL abre o "Primeiro acesso" já preenchido
+let convitePend = null;
+{ const m = location.hash.match(/(?:^#|&)convite=([^&]+)/); if (m) { try { convitePend = decodeURIComponent(m[1]).trim().toLowerCase() } catch (x) { } history.replaceState(null, '', location.pathname + location.search) } }
+window.addEventListener('hashchange', () => {
+  const m = location.hash.match(/(?:^#|&)convite=([^&]+)/); if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (me || !sb) return; let em = ''; try { em = decodeURIComponent(m[1]).trim().toLowerCase() } catch (x) { return }
+  convitePend = em; if (!$('#modal').classList.contains('on')) A.primeiroAcesso(); const i = $('#paE'); if (i) { i.value = em; $('#paN')?.focus() }
+});
 if (CFG.supabaseUrl && CFG.supabaseAnonKey && window.supabase) {
   sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
   let atual;

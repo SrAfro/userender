@@ -19,8 +19,8 @@ App web para gerenciar escalas de plantão: ofertas com contagem regressiva, sor
 
 ### 2. Login por e-mail
 Em **Authentication → URL Configuration**:
-- **Site URL**: `https://srafro.github.io/userender/`
-- **Redirect URLs**: adicione `https://srafro.github.io/userender/`
+- **Site URL**: `https://userende.app/`
+- **Redirect URLs**: adicione `https://userende.app/` e `https://userende.app/**`
 
 Em **Authentication → Sign In / Providers → Email**:
 - **Confirm email**: deixe ligado (mais seguro) ou desligue durante o piloto, para ninguém travar esperando o e-mail.
@@ -32,14 +32,39 @@ Em **Project Settings → API**, copie a **Project URL** e a chave **anon public
 A chave *anon* é pública por natureza. Quem protege os dados são as regras de segurança do banco (RLS), já incluídas no `schema.sql`. **Nunca** coloque a chave *service_role* nem a senha do banco aqui.
 
 ### 4. Publicar (GitHub Pages)
-No repositório: **Settings → Pages → Source: Deploy from a branch → main / (root) → Save**. Em 1–2 minutos o app fica em `https://srafro.github.io/userender/`.
+No repositório: **Settings → Pages → Source: Deploy from a branch → main / (root) → Save**. O app fica em `https://userende.app/` (domínio próprio, definido no arquivo `CNAME`; não apague esse arquivo).
 
-### 5. Primeiro acesso
+### 5. E-mail de convite (Edge Function `enviar-convite`)
+Ao convidar alguém (em **Usuários** ou ao adicionar e-mails no grupo de uma escala), o app manda um e-mail com o botão **Criar minha conta**. A pessoa cai direto no **Primeiro acesso**, com o e-mail preenchido, e cria a própria senha. A conta só é criada nesse momento.
+
+1. No Supabase: **Edge Functions → Deploy a new function → Via Editor**. Nome: `enviar-convite`. Cole todo o conteúdo de [`supabase/functions/enviar-convite/index.ts`](supabase/functions/enviar-convite/index.ts) e clique em **Deploy**. Deixe ligada a opção **Verify JWT**.
+2. Em **Edge Functions → Secrets**, cadastre:
+
+| Nome | Valor |
+|---|---|
+| `SMTP_HOST` | servidor SMTP do seu e-mail (ex.: `smtp.hostinger.com`, `smtp.gmail.com`) |
+| `SMTP_PORT` | `465` (SSL; as portas 25 e 587 são bloqueadas nas Edge Functions) |
+| `SMTP_USER` | e-mail que envia os convites |
+| `SMTP_PASS` | senha desse e-mail (no Gmail, uma "senha de app") |
+| `APP_URL` | `https://userende.app/` |
+| `SMTP_FROM` | opcional: remetente, se diferente de `SMTP_USER` |
+
+A senha fica só nos Secrets do Supabase, nunca no código. Se o e-mail falhar, o convite continua valendo: o app avisa e oferece **Reenviar e-mail** ou **Enviar pelo WhatsApp**. Cada e-mail pode receber no máximo um envio a cada 5 minutos.
+
+### 6. Primeiro acesso
 1. Abra o link e clique em **Primeiro acesso**. O **primeiro cadastro vira administrador**.
 2. Em **Configurações**, confira os turnos, os critérios de avaliação e o viés do sorteio.
 3. Em **Usuários → Convidar**, cadastre o e-mail dos gestores.
 4. Em **Escalas e grupos**, crie as escalas, escolha o gestor e adicione os e-mails dos plantonistas.
-5. Envie o link do app para a equipe. Cada pessoa entra em **Primeiro acesso** com o e-mail convidado e cria a própria senha. Quem não foi convidado não consegue se cadastrar.
+5. Os convidados recebem o e-mail de convite. Se não chegar, use **Enviar pelo WhatsApp**. Quem não foi convidado não consegue se cadastrar.
+
+---
+
+## Como funciona no dia a dia
+- **Escala**: criada uma vez (nome, setor, turnos, gestor e grupo) e vale para todos os meses.
+- **Ofertas**: o gestor gera e publica a cada mês em **Ofertar plantões**. A tela já vem preenchida com as vagas e os dias usados da última vez.
+- **Escala fixa contínua**: o plantonista aceita uma vez e os meses seguintes são reservados sozinhos (sempre 2 meses à frente), até o gestor cancelar. As datas reservadas já saem descontadas das vagas ofertadas. Também existe a opção "Só este mês".
+- **Valor do plantão**: cada plantonista informa quanto recebe por plantão em cada escala (na primeira vez que confirma ou se candidata, ou na **Calculadora**). O valor fica gravado para os próximos meses e **só ele vê**, nem gestor nem administrador.
 
 ---
 
@@ -56,6 +81,8 @@ O sorteio ponderado escolhe os contemplados usando esses pesos. Antes, são excl
 | `index.html`, `app.js`, `style.css` | o aplicativo |
 | `config.js` | endereço e chave pública do Supabase |
 | `supabase/schema.sql` | tabelas, regras de segurança e funções (sorteio, trocas, devoluções…) |
+| `supabase/functions/enviar-convite/index.ts` | Edge Function que envia o e-mail de convite |
+| `CNAME` | domínio `userende.app` (criado pelo GitHub — não apagar) |
 
 ## Backup
 O Supabase faz backup diário automático (plano gratuito: 7 dias). Em **Configurações → Copiar backup**, o administrador também pode copiar os dados em JSON.
